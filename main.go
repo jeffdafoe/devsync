@@ -211,7 +211,7 @@ func (u *ui) bind() {
 				return
 			}
 			if err := u.restart(); err != nil {
-				u.app.addLog("warn", "Updated, but cannot restart devsync: %v. Close and start it again.", err)
+				u.upd.restartFailed(err)
 			}
 		}()
 	})
@@ -315,7 +315,14 @@ func (u *ui) restart() error {
 	// Let a pending promise resolve in the page before the window closes.
 	go func() {
 		time.Sleep(300 * time.Millisecond)
-		u.w.Terminate()
+		// Terminate is PostQuitMessage, which posts to the queue of the
+		// thread that calls it. Called from this goroutine it would reach a
+		// thread with no window, the UI loop would never end, and the new
+		// process would give up waiting for the instance lock. Dispatch
+		// runs it on the UI thread.
+		u.w.Dispatch(func() {
+			u.w.Terminate()
+		})
 	}()
 	return nil
 }
