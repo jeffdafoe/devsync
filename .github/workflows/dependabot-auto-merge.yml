@@ -1,0 +1,48 @@
+name: Dependabot Auto-Merge
+
+on:
+  pull_request:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  auto-merge:
+    name: Auto-Merge
+    runs-on: ubuntu-latest
+    if: github.actor == 'dependabot[bot]'
+    env:
+      # A step cannot test a secret in `if`, but it can test an env value.
+      HAVE_APP: ${{ secrets.DEPENDABOT_APP_CLIENT_ID != '' && secrets.DEPENDABOT_APP_KEY != '' }}
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v3
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Say why nothing merges
+        if: env.HAVE_APP != 'true'
+        run: echo "::notice::The Dependabot secrets DEPENDABOT_APP_CLIENT_ID and DEPENDABOT_APP_KEY are not set, so this PR waits for a person."
+
+      # GitHub starts no workflows for events caused by GITHUB_TOKEN, so a merge
+      # made with it gets no push CI (tests, CodeQL) on main.
+      # Events caused by a GitHub App token do start workflows. Workflows started
+      # by Dependabot can read only Dependabot secrets, so both secrets live there.
+      - name: Mint a GitHub App token
+        if: env.HAVE_APP == 'true' && steps.metadata.outputs.update-type != 'version-update:semver-major'
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.DEPENDABOT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DEPENDABOT_APP_KEY }}
+
+      - name: Approve and auto-merge patch/minor updates
+        if: env.HAVE_APP == 'true' && steps.metadata.outputs.update-type != 'version-update:semver-major'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          gh pr review "$PR_URL" --approve --body "Auto-approved (dependabot ${{ steps.metadata.outputs.update-type }})"
+          gh pr merge "$PR_URL" --auto --squash
