@@ -1,5 +1,10 @@
 # devsync
 
+[![release](https://img.shields.io/github/v/release/jeffdafoe/devsync?display_name=tag&label=release)](https://github.com/jeffdafoe/devsync/releases/latest)
+[![CI](https://github.com/jeffdafoe/devsync/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jeffdafoe/devsync/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/jeffdafoe/devsync/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/jeffdafoe/devsync/actions/workflows/codeql.yml)
+[![license](https://img.shields.io/github/license/jeffdafoe/devsync)](LICENSE)
+
 For developers who edit code on Windows and run it on a remote Linux dev
 server. devsync watches a local git checkout and keeps a folder on the server
 up to date over SFTP.
@@ -24,7 +29,10 @@ differences:
 ## Download
 
 Each release has a built `devsync.exe` and `checksums.txt`:
-https://github.com/jeffdafoe/devsync/releases
+https://github.com/jeffdafoe/devsync/releases/latest
+
+A release is made automatically for each change on `main` that alters the
+exe.
 
 To check that GitHub Actions built the file from this repo:
 

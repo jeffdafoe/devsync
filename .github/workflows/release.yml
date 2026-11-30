@@ -3,11 +3,20 @@ name: Release
 # A v* tag publishes a release with devsync.exe and checksums.txt. Both files
 # get a signed build provenance attestation, and the release becomes public
 # only after that.
+#
+# Two ways in: a person pushes a v* tag, or auto-release.yml calls this
+# workflow with the tag that it just created.
 
 on:
     push:
         tags:
             - 'v*'
+    workflow_call:
+        inputs:
+            tag:
+                description: "The existing v* tag to release"
+                required: true
+                type: string
 
 permissions:
     contents: read
@@ -29,7 +38,8 @@ jobs:
         env:
             GH_TOKEN: ${{ github.token }}
             GH_REPO: ${{ github.repository }}
-            TAG: ${{ github.ref_name }}
+            # In a call, github.ref_name is the caller's branch, not the tag.
+            TAG: ${{ inputs.tag || github.ref_name }}
         steps:
             # A re-run never touches a release that is already public, since
             # someone may be downloading it. A draft left by a failed run is
@@ -56,6 +66,7 @@ jobs:
             - uses: actions/checkout@v7
               if: steps.existing.outputs.published != 'true'
               with:
+                  ref: refs/tags/${{ inputs.tag || github.ref_name }}
                   persist-credentials: false
 
             - uses: actions/setup-go@v7
