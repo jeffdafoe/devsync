@@ -147,7 +147,10 @@
         background: var(--input-bg);
     }
 
-    .settings { overflow-y: auto; }
+    /* The title bar and the footer stay in view; only the panels scroll. */
+    .settings-bar { display: flex; justify-content: space-between; align-items: center; }
+    .settings-bar b { font-size: 14px; }
+    .settings-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
     .settings h3 { margin: 0 0 8px; font-size: 13px; }
     .grid { display: grid; grid-template-columns: 170px 1fr; gap: 6px 10px; align-items: center; }
     .grid label { color: var(--muted); }
@@ -283,6 +286,11 @@
 </div>
 
 <div id="settingsView" class="view settings hidden">
+    <div class="settings-bar">
+        <b>Settings</b>
+        <button id="closeSettings" title="Close without saving (Esc)">✕ Close</button>
+    </div>
+    <div class="settings-body">
     <div class="panel">
         <h3>Connection</h3>
         <div class="grid">
@@ -343,6 +351,7 @@
             <div><input id="deleteConfirmOver" type="number" min="0"> <span class="hint">files at once (0 = always ask)</span></div>
             <span></span><span class="hint">Server files found by a full sync are always held for review.</span>
         </div>
+    </div>
     </div>
 
     <div class="footer">
@@ -491,6 +500,7 @@
         window.devsyncInstallUpdate();
     };
     $("cancelSettings").onclick = closeSettings;
+    $("closeSettings").onclick = closeSettings;
     $("saveSettings").onclick = saveSettings;
     $("foldersAll").onclick = () => setAllFolders(true);
     $("foldersNone").onclick = () => setAllFolders(false);
@@ -749,6 +759,7 @@
         $("settingsError").textContent = "";
         if (p.setup) {
             $("cancelSettings").classList.add("hidden");
+            $("closeSettings").classList.add("hidden");
             $("saveSettings").textContent = "Save and start";
             if (p.problem) {
                 $("settingsError").textContent = p.problem;
@@ -1290,6 +1301,12 @@
     document.addEventListener("keydown", (ev) => {
         if (ev.key === "Escape") {
             hideMenu();
+            // Esc leaves Settings without a save. In setup mode there is no
+            // main view to go back to, and the Close button is hidden.
+            const open = !$("settingsView").classList.contains("hidden");
+            if (open && !$("closeSettings").classList.contains("hidden")) {
+                closeSettings();
+            }
         }
     });
     window.addEventListener("blur", hideMenu);
