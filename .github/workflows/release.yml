@@ -76,7 +76,9 @@ jobs:
               if: steps.existing.outputs.published != 'true'
               run: |
                   mkdir dist
-                  go build -trimpath -ldflags "-H windowsgui" -o dist/devsync.exe
+                  # main.Version turns the update check on (update.go); it is
+                  # the tag without the leading v.
+                  go build -trimpath -ldflags "-H windowsgui -X main.Version=${TAG#v}" -o dist/devsync.exe
                   cd dist
                   sha256sum devsync.exe > checksums.txt
                   cat checksums.txt

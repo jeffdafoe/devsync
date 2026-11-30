@@ -45,6 +45,10 @@ type Config struct {
 	ProtectGitignored bool     `json:"protectGitignored"`
 	DeleteProtect     []string `json:"deleteProtect"`
 	DeleteConfirmOver int      `json:"deleteConfirmOver"`
+
+	// CheckUpdates looks for a newer release at start and once per day. A
+	// found release is only offered; a click installs it.
+	CheckUpdates bool `json:"checkUpdates"`
 }
 
 func defaultConfig() *Config {
@@ -67,6 +71,7 @@ func defaultConfig() *Config {
 		KeepaliveTimeoutSeconds: 15,
 		SkipGitSymlinks:         true,
 		CreateSymlinks:          true,
+		CheckUpdates:            true,
 		// Delete settings have no defaults: deletes stay off until the
 		// config file turns them on.
 	}

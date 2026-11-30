@@ -264,6 +264,13 @@
         </div>
     </div>
 
+    <div id="updateBanner" class="panel banner hidden">
+        <div class="row">
+            <div><b id="updateText"></b> <span id="updateNote" class="muted"></span></div>
+            <button id="installUpdate">Update and restart</button>
+        </div>
+    </div>
+
     <div class="panel">
         <div class="row">
             <div id="label" class="progress-label">Up to date</div>
@@ -287,6 +294,8 @@
             <label for="knownHosts">known_hosts file</label><input id="knownHosts" type="text">
             <label for="keepaliveSeconds">Keepalive every (s)</label><input id="keepaliveSeconds" type="number" min="1">
             <label for="keepaliveTimeoutSeconds">Server down after (s)</label><input id="keepaliveTimeoutSeconds" type="number" min="1">
+            <span></span><label class="check"><input id="checkUpdates" type="checkbox"> Check for updates</label>
+            <span></span><span id="versionHint" class="hint"></span>
         </div>
     </div>
 
@@ -471,12 +480,16 @@
     const textFields = ["host", "user", "localDir", "remoteDir", "knownHosts"];
     const listFields = ["exclude", "textMask", "deleteProtect"];
     const boolFields = ["syncOnStart", "preserveTime", "skipGitSymlinks", "createSymlinks",
-        "deleteEnabled", "deleteRootFiles", "protectGitignored"];
+        "deleteEnabled", "deleteRootFiles", "protectGitignored", "checkUpdates"];
 
     $("pause").onclick = () => window.devsyncPause(!paused);
     $("full").onclick = () => window.devsyncFullSync();
     $("reconnect").onclick = () => window.devsyncReconnect();
     $("openSettings").onclick = () => openSettings();
+    $("installUpdate").onclick = () => {
+        $("installUpdate").disabled = true;
+        window.devsyncInstallUpdate();
+    };
     $("cancelSettings").onclick = closeSettings;
     $("saveSettings").onclick = saveSettings;
     $("foldersAll").onclick = () => setAllFolders(true);
@@ -568,6 +581,22 @@
             $("bannerSource").textContent = "(found by " + s.reviewSource + ")";
         } else {
             $("banner").classList.add("hidden");
+        }
+
+        const up = s.update;
+        $("updateBanner").classList.toggle("hidden", !up.available);
+        if (up.available) {
+            $("updateText").textContent = "Version " + up.available + " is available";
+            let note = "";
+            if (up.installing) {
+                note = "Downloading…";
+            } else if (up.error) {
+                note = "Update failed: " + up.error;
+            } else if (s.xfer.active) {
+                note = "(wait for the transfer to finish)";
+            }
+            $("updateNote").textContent = note;
+            $("installUpdate").disabled = up.installing || s.xfer.active;
         }
 
         let label = "Up to date";
@@ -711,6 +740,11 @@
             addFolderBox(name, chosen.has(name.toLowerCase()));
         }
         $("addFolder").value = "";
+        if (p.version === "dev") {
+            $("versionHint").textContent = "This is a local build. It does not check for updates.";
+        } else {
+            $("versionHint").textContent = "This is version " + p.version + ". An update is offered, never installed without a click.";
+        }
         $("configPath").textContent = p.configPath;
         $("settingsError").textContent = "";
         if (p.setup) {

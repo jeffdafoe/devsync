@@ -907,6 +907,9 @@ type Snapshot struct {
 
 	Xfer xferSnapshot `json:"xfer"`
 
+	// Filled by the UI push loop, not by App.snapshot.
+	Update updateStatus `json:"update"`
+
 	Host      string     `json:"host"`
 	LocalDir  string     `json:"localDir"`
 	RemoteDir string     `json:"remoteDir"`

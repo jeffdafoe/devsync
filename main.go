@@ -75,6 +75,7 @@ func main() {
 	app := newApp(cfg)
 	app.hwnd = uintptr(w.Window())
 	ui := &ui{w: w, app: app, exe: exe, configPath: configPath, setup: setup}
+	ui.upd = &updater{exe: exe, log: app.addLog}
 	if setup && !errors.Is(problem, errNoConfig) {
 		ui.problem = problem.Error()
 	}
@@ -82,6 +83,9 @@ func main() {
 	w.SetHtml(pageHTML)
 	if !setup {
 		app.start()
+		if cfg.CheckUpdates {
+			go ui.upd.run()
+		}
 		go ui.pushLoop()
 	}
 	w.Run()
@@ -134,6 +138,7 @@ func closeWarning(title string) {
 type ui struct {
 	w          webview2.WebView
 	app        *App
+	upd        *updater
 	exe        string
 	configPath string
 	// setup is true when the window shows only Settings; problem is what is
@@ -152,6 +157,7 @@ type settingsPayload struct {
 	ConfigPath string   `json:"configPath"`
 	Setup      bool     `json:"setup"`
 	Problem    string   `json:"problem"`
+	Version    string   `json:"version"`
 }
 
 // Bound functions run on the UI thread, so they do only quick work.
@@ -193,9 +199,22 @@ func (u *ui) bind() {
 			ConfigPath: u.configPath,
 			Setup:      u.setup,
 			Problem:    u.problem,
+			Version:    Version,
 		}
 	})
 	u.w.Bind("devsyncSaveSettings", u.saveSettings)
+	// The download takes seconds, so it runs off the UI thread. The page
+	// follows it through the update status in each snapshot.
+	u.w.Bind("devsyncInstallUpdate", func() {
+		go func() {
+			if err := u.upd.install(); err != nil {
+				return
+			}
+			if err := u.restart(); err != nil {
+				u.app.addLog("warn", "Updated, but cannot restart devsync: %v. Close and start it again.", err)
+			}
+		}()
+	})
 
 	// Folder lists and the transfer plan wait for the server, so they run off
 	// the UI thread and answer through devsyncReply.
@@ -281,15 +300,24 @@ func (u *ui) saveSettings(raw string) string {
 	if err := saveConfig(u.configPath, cfg); err != nil {
 		return "Cannot write " + u.configPath + ": " + err.Error()
 	}
-	if err := exec.Command(u.exe, "--restart").Start(); err != nil {
+	if err := u.restart(); err != nil {
 		return "Saved, but cannot restart devsync: " + err.Error() + ". Close and start it again."
 	}
-	// Let the promise resolve in the page before the window closes.
+	return ""
+}
+
+// restart starts a new devsync process and closes this one. The new process
+// waits for this one's instance lock (--restart).
+func (u *ui) restart() error {
+	if err := exec.Command(u.exe, "--restart").Start(); err != nil {
+		return err
+	}
+	// Let a pending promise resolve in the page before the window closes.
 	go func() {
 		time.Sleep(300 * time.Millisecond)
 		u.w.Terminate()
 	}()
-	return ""
+	return nil
 }
 
 // topFolders lists the local top-level folders for the delete checklist,
@@ -329,6 +357,7 @@ func (u *ui) pushLoop() {
 			continue
 		}
 		snap := u.app.snapshot(since)
+		snap.Update = u.upd.snapshot()
 		if n := len(snap.Log); n > 0 {
 			u.mu.Lock()
 			u.sentSeq = snap.Log[n-1].Seq

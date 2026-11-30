@@ -32,6 +32,18 @@ To check that GitHub Actions built the file from this repo:
 gh attestation verify devsync.exe --repo jeffdafoe/devsync
 ```
 
+## Updates
+
+A release build checks GitHub for a newer release at start and once per day.
+When there is one, a banner shows **Update and restart**. Nothing installs
+without that click.
+
+- devsync downloads the new exe and compares its SHA-256 with the release's
+  `checksums.txt` before it replaces anything.
+- The old exe stays as `devsync.old.exe` until the next start.
+- "Check for updates" in Settings turns the check off.
+- An exe that you build yourself never checks and never replaces itself.
+
 ## Build
 
 ```
