@@ -147,8 +147,8 @@
         background: var(--input-bg);
     }
 
-    /* The title bar and the footer stay in view; only the panels scroll. */
-    .settings-bar { display: flex; justify-content: space-between; align-items: center; }
+    /* The bar with Cancel and Save stays in view; only the panels scroll. */
+    .settings-bar { display: flex; align-items: center; gap: 8px; }
     .settings-bar b { font-size: 14px; }
     .settings-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
     .settings h3 { margin: 0 0 8px; font-size: 13px; }
@@ -288,8 +288,11 @@
 <div id="settingsView" class="view settings hidden">
     <div class="settings-bar">
         <b>Settings</b>
-        <button id="closeSettings" title="Close without saving (Esc)">✕ Close</button>
+        <span id="settingsError" class="error-text grow"></span>
+        <button id="cancelSettings" title="Close without saving (Esc)">Cancel</button>
+        <button id="saveSettings" class="primary">Save and restart</button>
     </div>
+    <div id="configPath" class="hint"></div>
     <div class="settings-body">
     <div class="panel">
         <h3>Connection</h3>
@@ -352,13 +355,6 @@
             <span></span><span class="hint">Server files found by a full sync are always held for review.</span>
         </div>
     </div>
-    </div>
-
-    <div class="footer">
-        <span id="settingsError" class="error-text grow"></span>
-        <span id="configPath" class="hint grow"></span>
-        <button id="cancelSettings">Cancel</button>
-        <button id="saveSettings" class="primary">Save and restart</button>
     </div>
 </div>
 
@@ -500,7 +496,6 @@
         window.devsyncInstallUpdate();
     };
     $("cancelSettings").onclick = closeSettings;
-    $("closeSettings").onclick = closeSettings;
     $("saveSettings").onclick = saveSettings;
     $("foldersAll").onclick = () => setAllFolders(true);
     $("foldersNone").onclick = () => setAllFolders(false);
@@ -759,7 +754,6 @@
         $("settingsError").textContent = "";
         if (p.setup) {
             $("cancelSettings").classList.add("hidden");
-            $("closeSettings").classList.add("hidden");
             $("saveSettings").textContent = "Save and start";
             if (p.problem) {
                 $("settingsError").textContent = p.problem;
@@ -1302,9 +1296,9 @@
         if (ev.key === "Escape") {
             hideMenu();
             // Esc leaves Settings without a save. In setup mode there is no
-            // main view to go back to, and the Close button is hidden.
+            // main view to go back to, and the Cancel button is hidden.
             const open = !$("settingsView").classList.contains("hidden");
-            if (open && !$("closeSettings").classList.contains("hidden")) {
+            if (open && !$("cancelSettings").classList.contains("hidden")) {
                 closeSettings();
             }
         }
