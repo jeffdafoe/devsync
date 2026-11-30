@@ -21,6 +21,17 @@ differences:
 - The server's host key in `%USERPROFILE%\.ssh\known_hosts`.
 - `git` on PATH.
 
+## Download
+
+Each release has a built `devsync.exe` and `checksums.txt`:
+https://github.com/jeffdafoe/devsync/releases
+
+To check that GitHub Actions built the file from this repo:
+
+```
+gh attestation verify devsync.exe --repo jeffdafoe/devsync
+```
+
 ## Build
 
 ```
@@ -38,22 +49,14 @@ windres --target=pe-x86-64 -I winres -i winres/devsync.rc -O coff -o rsrc_window
 
 ## Setup
 
-Start `devsync.exe`. The first run writes `devsync.json` next to the exe and
-stops with a config error, because the file has no server yet. Fill in these
-values and start devsync again:
+Start `devsync.exe`. The first run opens **Settings**. Enter the host, the
+user, the local folder and the remote folder, then click **Save and start**.
+devsync checks the values, writes `devsync.json` next to the exe and starts
+the sync.
 
-```json
-{
-    "host": "dev.example.com",
-    "port": 22,
-    "user": "me",
-    "localDir": "C:\\work\\main",
-    "remoteDir": "/srv/www/main"
-}
-```
-
-After that, use the **Settings** button for all other settings. **Save and
-restart** checks the values, writes the file and restarts devsync.
+Later, the **Settings** button opens the same screen. If `devsync.json` has a
+value that no longer works (for example a local folder that is gone), devsync
+opens Settings at start and shows the problem.
 
 ## How the sync works
 

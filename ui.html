@@ -476,7 +476,7 @@
     $("pause").onclick = () => window.devsyncPause(!paused);
     $("full").onclick = () => window.devsyncFullSync();
     $("reconnect").onclick = () => window.devsyncReconnect();
-    $("openSettings").onclick = openSettings;
+    $("openSettings").onclick = () => openSettings();
     $("cancelSettings").onclick = closeSettings;
     $("saveSettings").onclick = saveSettings;
     $("foldersAll").onclick = () => setAllFolders(true);
@@ -688,8 +688,10 @@
         $("reviewOverlay").classList.remove("hidden");
     }
 
-    async function openSettings() {
-        const p = await window.devsyncGetSettings();
+    // p is given only at start, in setup mode: the config cannot run a sync,
+    // so Settings is the whole window and has no Cancel.
+    async function openSettings(p) {
+        p = p || await window.devsyncGetSettings();
         const c = p.config;
         for (const f of textFields) {
             $(f).value = c[f] || "";
@@ -711,6 +713,15 @@
         $("addFolder").value = "";
         $("configPath").textContent = p.configPath;
         $("settingsError").textContent = "";
+        if (p.setup) {
+            $("cancelSettings").classList.add("hidden");
+            $("saveSettings").textContent = "Save and start";
+            if (p.problem) {
+                $("settingsError").textContent = p.problem;
+            } else {
+                $("configPath").textContent = "Enter the host, user and both folders. Settings go to " + p.configPath;
+            }
+        }
         $("mainView").classList.add("hidden");
         $("settingsView").classList.remove("hidden");
     }
@@ -1458,7 +1469,13 @@
         updateXferButtons();
     }
 
-    window.addEventListener("DOMContentLoaded", () => window.devsyncReady());
+    window.addEventListener("DOMContentLoaded", async () => {
+        window.devsyncReady();
+        const p = await window.devsyncGetSettings();
+        if (p.setup) {
+            openSettings(p);
+        }
+    });
 </script>
 </body>
 </html>

@@ -3,6 +3,7 @@ package main
 import (
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,24 +32,33 @@ func main() {
 		return
 	}
 	configPath := filepath.Join(filepath.Dir(exe), "devsync.json")
-	cfg, err := loadConfig(configPath)
+	cfg, problem, err := loadConfig(configPath)
 	if err != nil {
 		showWarning("devsync – config error", err.Error()+"\n\nFix "+configPath+" and start devsync again.")
 		return
 	}
-	// After a settings save, the old process is still exiting when the new
-	// one starts, so wait for its lock instead of refusing to start.
-	restarted := len(os.Args) > 1 && os.Args[1] == "--restart"
-	if !singleInstance(cfg, restarted) {
-		showWarning("devsync", "devsync is already running for "+cfg.LocalDir+".")
-		return
+	// Setup mode: the config cannot run a sync yet (first run, or a value
+	// that no longer works). The window shows only Settings, and nothing
+	// connects or watches until a save restarts devsync.
+	setup := problem != nil
+	title := "devsync – " + cfg.Host
+	if setup {
+		title = "devsync – setup"
+	} else {
+		// After a settings save, the old process is still exiting when the
+		// new one starts, so wait for its lock instead of refusing to start.
+		restarted := len(os.Args) > 1 && os.Args[1] == "--restart"
+		if !singleInstance(cfg, restarted) {
+			showWarning("devsync", "devsync is already running for "+cfg.LocalDir+".")
+			return
+		}
 	}
 
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		AutoFocus: true,
 		DataPath:  filepath.Join(os.Getenv("LOCALAPPDATA"), "devsync"),
 		WindowOptions: webview2.WindowOptions{
-			Title:  "devsync – " + cfg.Host,
+			Title:  title,
 			Width:  760,
 			Height: 580,
 			Center: true,
@@ -64,11 +74,16 @@ func main() {
 
 	app := newApp(cfg)
 	app.hwnd = uintptr(w.Window())
-	ui := &ui{w: w, app: app, exe: exe, configPath: configPath}
+	ui := &ui{w: w, app: app, exe: exe, configPath: configPath, setup: setup}
+	if setup && !errors.Is(problem, errNoConfig) {
+		ui.problem = problem.Error()
+	}
 	ui.bind()
 	w.SetHtml(pageHTML)
-	app.start()
-	go ui.pushLoop()
+	if !setup {
+		app.start()
+		go ui.pushLoop()
+	}
 	w.Run()
 }
 
@@ -121,6 +136,10 @@ type ui struct {
 	app        *App
 	exe        string
 	configPath string
+	// setup is true when the window shows only Settings; problem is what is
+	// wrong with the config file, or "" on the first run.
+	setup   bool
+	problem string
 
 	mu      sync.Mutex
 	ready   bool
@@ -131,6 +150,8 @@ type settingsPayload struct {
 	Config     *Config  `json:"config"`
 	Folders    []string `json:"folders"`
 	ConfigPath string   `json:"configPath"`
+	Setup      bool     `json:"setup"`
+	Problem    string   `json:"problem"`
 }
 
 // Bound functions run on the UI thread, so they do only quick work.
@@ -170,6 +191,8 @@ func (u *ui) bind() {
 			Config:     u.app.cfg,
 			Folders:    topFolders(u.app.cfg),
 			ConfigPath: u.configPath,
+			Setup:      u.setup,
+			Problem:    u.problem,
 		}
 	})
 	u.w.Bind("devsyncSaveSettings", u.saveSettings)

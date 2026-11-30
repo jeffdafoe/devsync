@@ -1,0 +1,75 @@
+name: "CI"
+
+# Build and test gate. devsync is a Windows program (WebView2, Pageant,
+# ReadDirectoryChangesW, the Recycle Bin), so the job runs on a Windows runner:
+# the tests call the same Windows APIs as the app.
+
+on:
+    push:
+        branches: ["main"]
+    pull_request:
+        branches: ["main"]
+
+# Least privilege: this workflow only reads the tree, builds and tests.
+permissions:
+    contents: read
+
+jobs:
+    build:
+        name: Build and test
+        runs-on: windows-latest
+        timeout-minutes: 15
+        defaults:
+            run:
+                shell: bash
+        steps:
+            - name: Keep LF line ends
+              # Git on the Windows runner converts LF to CRLF at checkout by
+              # default, and gofmt then reports every file.
+              run: git config --global core.autocrlf false
+
+            - name: Checkout repository
+              uses: actions/checkout@v7
+
+            - name: Set up Go
+              uses: actions/setup-go@v7
+              with:
+                  # Track the toolchain declared in go.mod rather than pinning a
+                  # second copy of the version here that can drift from it.
+                  go-version-file: go.mod
+
+            - name: Check formatting
+              # `gofmt -l` lists offenders but still exits 0, so the exit status
+              # alone would never fail the step.
+              run: |
+                  unformatted="$(gofmt -l .)"
+                  if [ -n "${unformatted}" ]; then
+                      echo "::error::gofmt reports unformatted files; run 'gofmt -w' on them"
+                      echo "${unformatted}"
+                      exit 1
+                  fi
+
+            - name: Vet
+              run: go vet ./...
+
+            - name: Vulnerability check
+              # Known vulnerabilities in the toolchain go.mod pins and in the
+              # required modules, reported only where devsync reaches them.
+              # govulncheck is a `tool` in go.mod, so Dependabot's gomod
+              # updates bump it. A new Go security release turns this red,
+              # which is the signal to raise the toolchain line in go.mod.
+              run: go tool govulncheck ./...
+
+            - name: Test
+              run: go test -count=1 ./...
+
+            - name: Build
+              # -H windowsgui stops a console window from opening with the app.
+              run: go build -ldflags "-H windowsgui" -o devsync.exe
+
+            - name: Upload the exe
+              uses: actions/upload-artifact@v7
+              with:
+                  name: devsync-${{ github.sha }}
+                  path: devsync.exe
+                  if-no-files-found: error

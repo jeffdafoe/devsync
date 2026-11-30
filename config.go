@@ -50,7 +50,7 @@ type Config struct {
 func defaultConfig() *Config {
 	return &Config{
 		// Host, User, LocalDir and RemoteDir have no defaults. The first run
-		// writes them empty and normalizeConfig then asks for them.
+		// opens Settings to ask for them.
 		Port:    22,
 		Exclude: []string{"composer.lock", ".git/", "vendor/", "node_modules/"},
 		TextMask: []string{
@@ -72,24 +72,30 @@ func defaultConfig() *Config {
 	}
 }
 
-// loadConfig reads the config file, or writes the defaults to it when it does
-// not exist yet. Fields missing from an older file keep their defaults.
-func loadConfig(file string) (*Config, error) {
-	cfg := defaultConfig()
+// errNoConfig is the problem loadConfig reports on the first run.
+var errNoConfig = errors.New("no config file yet")
+
+// loadConfig reads the config file. Fields missing from an older file keep
+// their defaults.
+//
+// It separates two kinds of failure. A file that is missing, or that holds
+// values that cannot work, comes back as problem together with the config as
+// far as it was read: main then opens Settings so the user can fix it. Only a
+// file that cannot be read or parsed is err, because then there is nothing
+// safe to show in the form.
+func loadConfig(file string) (cfg *Config, problem error, err error) {
+	cfg = defaultConfig()
 	data, err := os.ReadFile(file)
 	if errors.Is(err, os.ErrNotExist) {
-		if err := saveConfig(file, cfg); err != nil {
-			return nil, err
-		}
-	} else if err != nil {
-		return nil, err
-	} else if err := json.Unmarshal(data, cfg); err != nil {
-		return nil, fmt.Errorf("%s: %w", file, err)
+		return cfg, errNoConfig, nil
 	}
-	if err := normalizeConfig(cfg); err != nil {
-		return nil, err
+	if err != nil {
+		return nil, nil, err
 	}
-	return cfg, nil
+	if err := json.Unmarshal(data, cfg); err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", file, err)
+	}
+	return cfg, normalizeConfig(cfg), nil
 }
 
 func saveConfig(file string, cfg *Config) error {
@@ -155,7 +161,11 @@ func normalizeConfig(cfg *Config) error {
 	if cfg.RemoteDir == "/" {
 		return errors.New("remote folder cannot be /")
 	}
-	cfg.LocalDir = filepath.Clean(cfg.LocalDir)
+	// filepath.Clean turns "" into ".", which exists, so check before it.
+	if !filepath.IsAbs(strings.TrimSpace(cfg.LocalDir)) {
+		return fmt.Errorf("local folder must be a full path: %q", cfg.LocalDir)
+	}
+	cfg.LocalDir = filepath.Clean(strings.TrimSpace(cfg.LocalDir))
 	if fi, err := os.Stat(cfg.LocalDir); err != nil || !fi.IsDir() {
 		return fmt.Errorf("local folder does not exist: %s", cfg.LocalDir)
 	}

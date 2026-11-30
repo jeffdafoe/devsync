@@ -1,0 +1,20 @@
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    # codeql-action is pinned to the moving @v4 tag, which picks up every 4.x
+    # release by itself. Without this, Dependabot rewrites @v4 to an exact 4.x
+    # pin and every CodeQL release then needs a workflow-file PR. Majors still
+    # get a PR.
+    ignore:
+      - dependency-name: github/codeql-action
+        update-types: ["version-update:semver-minor", "version-update:semver-patch"]
