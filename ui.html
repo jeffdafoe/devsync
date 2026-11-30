@@ -147,9 +147,8 @@
         background: var(--input-bg);
     }
 
-    /* The bar with Cancel and Save stays in view; only the panels scroll. */
-    .settings-bar { display: flex; align-items: center; gap: 8px; }
-    .settings-bar b { font-size: 14px; }
+    /* The row with Cancel and Save is first and stays in view; only the
+       panels scroll. */
     .settings-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
     .settings h3 { margin: 0 0 8px; font-size: 13px; }
     .grid { display: grid; grid-template-columns: 170px 1fr; gap: 6px 10px; align-items: center; }
@@ -286,13 +285,12 @@
 </div>
 
 <div id="settingsView" class="view settings hidden">
-    <div class="settings-bar">
-        <b>Settings</b>
+    <div class="footer">
         <span id="settingsError" class="error-text grow"></span>
+        <span id="configPath" class="hint grow"></span>
         <button id="cancelSettings" title="Close without saving (Esc)">Cancel</button>
         <button id="saveSettings" class="primary">Save and restart</button>
     </div>
-    <div id="configPath" class="hint"></div>
     <div class="settings-body">
     <div class="panel">
         <h3>Connection</h3>
