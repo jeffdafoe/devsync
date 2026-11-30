@@ -1,0 +1,373 @@
+package main
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Deletes from the transfer screen. Local deletes go to the Recycle Bin.
+// Server deletes cannot be undone, so they are refused where DeleteProtect
+// would stop a sync delete, and for the remote folder and the folders above it.
+
+type deleteRequest struct {
+	Remote bool     `json:"remote"`
+	Dir    string   `json:"dir"`
+	Names  []string `json:"names"`
+}
+
+type deletePlan struct {
+	ID     int      `json:"id"`
+	Remote bool     `json:"remote"`
+	Dir    string   `json:"dir"`
+	Names  []string `json:"names"`
+	Files  int      `json:"files"`
+	Dirs   int      `json:"dirs"`
+	Bytes  int64    `json:"bytes"`
+
+	paths []string // the selected items, full paths
+	files []string // remote: everything that is not a folder, symlinks too
+	dirs  []string // remote: folders, parents first
+}
+
+// remoteProtected says why full may not be deleted, or "" when it may.
+func (a *App) remoteProtected(full string) string {
+	root := a.cfg.RemoteDir
+	if full == "/" || full == root || strings.HasPrefix(root, full+"/") {
+		return "is the remote folder or holds it"
+	}
+	rel, ok := strings.CutPrefix(full, root+"/")
+	if !ok {
+		return ""
+	}
+	lower := strings.ToLower(rel)
+	for _, p := range a.cfg.DeleteProtect {
+		p = strings.ToLower(strings.Trim(strings.ReplaceAll(p, `\`, "/"), "/"))
+		if p == "" {
+			continue
+		}
+		if lower == p || strings.HasPrefix(lower, p+"/") {
+			return "is under the Never delete path " + p + "/"
+		}
+		if strings.HasPrefix(p, lower+"/") {
+			return "holds the Never delete path " + p + "/"
+		}
+	}
+	return ""
+}
+
+func (a *App) localProtected(full string) string {
+	root := strings.ToLower(a.cfg.LocalDir)
+	lower := strings.ToLower(full)
+	if filepath.Dir(full) == full || lower == root || strings.HasPrefix(root, lower+`\`) {
+		return "is the local folder, a drive, or holds the local folder"
+	}
+	return ""
+}
+
+func (a *App) planDelete(req deleteRequest) (*deletePlan, error) {
+	if err := checkNames(req.Names); err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	busy := a.xfer.active
+	a.mu.Unlock()
+	if busy {
+		return nil, fmt.Errorf("a transfer is running")
+	}
+
+	p := &deletePlan{Remote: req.Remote, Names: req.Names}
+	if req.Remote {
+		if err := a.walkRemoteDelete(p, req.Dir); err != nil {
+			return nil, err
+		}
+	} else if err := a.walkLocalDelete(p, req.Dir); err != nil {
+		return nil, err
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.xfer.active {
+		return nil, fmt.Errorf("a transfer is running")
+	}
+	a.xfer.nextID++
+	p.ID = a.xfer.nextID
+	a.xfer.delPlan = p
+	return p, nil
+}
+
+func (a *App) walkRemoteDelete(p *deletePlan, reqDir string) error {
+	s, err := a.liveSession()
+	if err != nil {
+		return err
+	}
+	dir, err := cleanRemoteDir(a.cfg.RemoteDir, reqDir, "")
+	if err != nil {
+		return err
+	}
+	p.Dir = dir
+	for _, name := range p.Names {
+		full := path.Join(dir, name)
+		if why := a.remoteProtected(full); why != "" {
+			a.addLog("warn", "Manual delete refused: %s %s", full, why)
+			return fmt.Errorf("not deleted: %s %s; use PuTTY for it", full, why)
+		}
+		p.paths = append(p.paths, full)
+		fi, err := s.sftp.Lstat(full)
+		if err != nil {
+			return err
+		}
+		if !fi.IsDir() {
+			p.files = append(p.files, full)
+			p.Files++
+			p.Bytes += fi.Size()
+			continue
+		}
+		w := s.sftp.Walk(full)
+		for w.Step() {
+			if err := w.Err(); err != nil {
+				return err
+			}
+			st := w.Stat()
+			if st.IsDir() {
+				p.dirs = append(p.dirs, w.Path())
+				p.Dirs++
+				continue
+			}
+			p.files = append(p.files, w.Path())
+			p.Files++
+			p.Bytes += st.Size()
+		}
+	}
+	return nil
+}
+
+func (a *App) walkLocalDelete(p *deletePlan, reqDir string) error {
+	dir, err := cleanLocalDir(a.cfg.LocalDir, reqDir, "")
+	if err != nil {
+		return err
+	}
+	p.Dir = dir
+	for _, name := range p.Names {
+		full := filepath.Join(dir, name)
+		if why := a.localProtected(full); why != "" {
+			a.addLog("warn", "Manual delete refused: %s %s", full, why)
+			return fmt.Errorf("not deleted: %s %s", full, why)
+		}
+		p.paths = append(p.paths, full)
+		fi, err := os.Lstat(full)
+		if err != nil {
+			return err
+		}
+		// A junction or symlink is removed itself, never what it points at.
+		if fi.Mode().Type() != fs.ModeDir {
+			p.Files++
+			p.Bytes += fi.Size()
+			continue
+		}
+		err = filepath.WalkDir(full, func(q string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.Type() == fs.ModeDir {
+				p.Dirs++
+				return nil
+			}
+			if d.IsDir() {
+				p.Files++
+				return filepath.SkipDir
+			}
+			p.Files++
+			if info, err := d.Info(); err == nil {
+				p.Bytes += info.Size()
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *App) startDelete(id int) error {
+	a.mu.Lock()
+	p := a.xfer.delPlan
+	a.mu.Unlock()
+	if p == nil || p.ID != id {
+		return fmt.Errorf("the selection changed; delete again")
+	}
+	var s *session
+	if p.Remote {
+		var err error
+		if s, err = a.liveSession(); err != nil {
+			return err
+		}
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.xfer.delPlan != p {
+		return fmt.Errorf("the selection changed; delete again")
+	}
+	if a.xfer.active {
+		return fmt.Errorf("a transfer is running")
+	}
+	a.xfer.delPlan = nil
+	a.xfer.active = true
+	a.xfer.cancel = false
+	a.xfer.done = 0
+	a.xfer.bytes = 0
+	a.xfer.totalBytes = 0
+	if p.Remote {
+		a.xfer.kind = "delete-remote"
+		a.xfer.total = len(p.files) + len(p.dirs)
+		go a.runRemoteDelete(s, p)
+	} else {
+		a.xfer.kind = "delete-local"
+		a.xfer.total = len(p.paths)
+		go a.runLocalDelete(p)
+	}
+	return nil
+}
+
+func (a *App) runRemoteDelete(s *session, p *deletePlan) {
+	start := time.Now()
+	var mu sync.Mutex
+	var lost error
+	failed := 0
+	removedFiles := 0
+	removedDirs := 0
+	stop := func(target string, err error) bool {
+		if isFileError(s, err) {
+			a.addLog("error", "Manual delete: %s: %v", target, err)
+			mu.Lock()
+			failed++
+			mu.Unlock()
+			return false
+		}
+		mu.Lock()
+		if lost == nil {
+			lost = err
+		}
+		mu.Unlock()
+		s.fail(err)
+		return true
+	}
+	step := func() {
+		a.mu.Lock()
+		a.xfer.done++
+		a.mu.Unlock()
+	}
+
+	work := make(chan string)
+	var wg sync.WaitGroup
+	for i := 0; i < a.cfg.ParallelUploads; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for f := range work {
+				err := s.sftp.Remove(f)
+				step()
+				if err != nil {
+					stop(f, err)
+					continue
+				}
+				a.addLog("del", "%s", f)
+				mu.Lock()
+				removedFiles++
+				mu.Unlock()
+			}
+		}()
+	}
+	for _, f := range p.files {
+		if a.xferCancelled() || s.isDead() {
+			break
+		}
+		work <- f
+	}
+	close(work)
+	wg.Wait()
+
+	// Reversed, the walk order has every folder after the folders inside it.
+	for i := len(p.dirs) - 1; i >= 0; i-- {
+		if a.xferCancelled() || s.isDead() {
+			break
+		}
+		d := p.dirs[i]
+		err := s.sftp.RemoveDirectory(d)
+		s.forgetDirs(d)
+		step()
+		if err != nil {
+			if stop(d, err) {
+				break
+			}
+			continue
+		}
+		a.addLog("del", "%s/", d)
+		removedDirs++
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cancelled := a.xfer.cancel
+	a.xfer = transferState{nextID: a.xfer.nextID}
+
+	text := fmt.Sprintf("Manual delete on the server in %s: %s and %s removed in %s", p.Dir,
+		countOf(removedFiles, "file"), countOf(removedDirs, "folder"), time.Since(start).Round(100*time.Millisecond))
+	if failed > 0 {
+		text += fmt.Sprintf(", %d failed", failed)
+	}
+	left := len(p.files) + len(p.dirs) - removedFiles - removedDirs - failed
+	if lost != nil {
+		a.addLogLocked("warn", "%s; stopped, connection lost (%v), %d not deleted", text, lost, left)
+		return
+	}
+	if cancelled && left > 0 {
+		a.addLogLocked("warn", "%s; cancelled, %d not deleted", text, left)
+		return
+	}
+	a.addLogLocked("info", "%s", text)
+}
+
+func (a *App) runLocalDelete(p *deletePlan) {
+	start := time.Now()
+	aborted, err := recycle(a.hwnd, p.paths)
+
+	// The shell moves the whole list in one call, so the result is per
+	// list: check each path to see what is gone.
+	var gone, left []string
+	for _, full := range p.paths {
+		if localMissing(full) {
+			gone = append(gone, full)
+		} else {
+			left = append(left, full)
+		}
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.xfer = transferState{nextID: a.xfer.nextID}
+	for _, full := range gone {
+		a.addLogLocked("del", "%s (Recycle Bin)", full)
+	}
+	if err != nil {
+		a.addLogLocked("error", "Manual delete in %s: %v", p.Dir, err)
+	}
+	text := fmt.Sprintf("Manual delete in %s: %s moved to the Recycle Bin in %s", p.Dir,
+		countOf(len(gone), "item"), time.Since(start).Round(100*time.Millisecond))
+	if len(left) > 0 {
+		reason := "failed"
+		if aborted {
+			reason = "cancelled"
+		}
+		a.addLogLocked("warn", "%s; %s, %s not deleted", text, reason, countOf(len(left), "item"))
+		return
+	}
+	a.addLogLocked("info", "%s", text)
+}

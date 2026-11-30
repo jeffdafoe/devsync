@@ -1,0 +1,1464 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>devsync</title>
+<style>
+    :root {
+        --bg: #f6f7f9;
+        --panel: #ffffff;
+        --text: #1d2330;
+        --muted: #6b7385;
+        --border: #dde1e8;
+        --accent: #2f6fdf;
+        --ok: #1f9d55;
+        --warn: #d98a00;
+        --bad: #d64545;
+        --bar-bg: #e7eaf0;
+        --input-bg: #ffffff;
+        --shade: rgba(20, 24, 32, 0.45);
+        --dir: #2f6fdf;
+        --dot: #8a4fbf;
+    }
+    @media (prefers-color-scheme: dark) {
+        :root {
+            --bg: #16191f;
+            --panel: #1e222a;
+            --text: #e3e6ec;
+            --muted: #8d95a6;
+            --border: #2e343f;
+            --accent: #5b8ff0;
+            --ok: #3cc477;
+            --warn: #f0a92e;
+            --bad: #f06a6a;
+            --bar-bg: #2a2f39;
+            --input-bg: #16191f;
+            --shade: rgba(0, 0, 0, 0.6);
+            --dir: #6fa0f5;
+            --dot: #c39be8;
+        }
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+        background: var(--bg);
+        color: var(--text);
+        font: 13px/1.4 "Segoe UI", system-ui, sans-serif;
+        user-select: none;
+    }
+    .view {
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        padding: 12px;
+        gap: 10px;
+    }
+    .panel {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 10px 12px;
+    }
+    .status { display: flex; align-items: center; gap: 10px; }
+    .dot { width: 12px; height: 12px; border-radius: 50%; background: var(--muted); flex: none; }
+    .dot.connected { background: var(--ok); }
+    .dot.connecting { background: var(--warn); }
+    .dot.offline { background: var(--bad); }
+    .dot.paused { background: var(--warn); }
+    .state { font-weight: 600; font-size: 14px; }
+    .reason { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .grow { flex: 1; min-width: 0; }
+    .paths { color: var(--muted); font-size: 12px; margin-top: 6px; font-family: Consolas, monospace; }
+    .bar { height: 10px; background: var(--bar-bg); border-radius: 5px; overflow: hidden; margin-top: 8px; }
+    .fill { height: 100%; width: 0; background: var(--accent); transition: width 0.2s; }
+    .fill.checking { background: var(--warn); }
+    .fill.deleting { background: var(--bad); }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    .progress-label { font-weight: 600; }
+    .counters { color: var(--muted); }
+    .counters .errors { color: var(--bad); font-weight: 600; cursor: pointer; text-decoration: underline; }
+    .buttons { display: flex; gap: 8px; }
+    button {
+        font: inherit;
+        padding: 5px 14px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--panel);
+        color: var(--text);
+        cursor: pointer;
+    }
+    button:hover:not(:disabled) { border-color: var(--accent); }
+    button:disabled { opacity: 0.45; cursor: default; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
+    .hidden { display: none !important; }
+    .banner { border-color: var(--warn); }
+    .banner b { color: var(--warn); }
+    .log {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        font-family: Consolas, monospace;
+        font-size: 12px;
+        padding: 6px 10px;
+        user-select: text;
+    }
+    .log div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .log .t { color: var(--muted); margin-right: 8px; }
+    .log .info { color: var(--accent); }
+    .log .warn { color: var(--warn); }
+    .log .error { color: var(--bad); }
+    .log .del { color: var(--bad); }
+
+    .overlay {
+        position: fixed;
+        inset: 0;
+        background: var(--shade);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+    }
+    .dialog {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        width: 100%;
+        max-width: 680px;
+        max-height: 100%;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding: 14px;
+    }
+    .dialog h2 { margin: 0; font-size: 15px; }
+    .muted { color: var(--muted); }
+    .list {
+        flex: 1;
+        min-height: 120px;
+        overflow: auto;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 6px 8px;
+        font-family: Consolas, monospace;
+        font-size: 12px;
+        white-space: pre;
+        user-select: text;
+        background: var(--input-bg);
+    }
+
+    .settings { overflow-y: auto; }
+    .settings h3 { margin: 0 0 8px; font-size: 13px; }
+    .grid { display: grid; grid-template-columns: 170px 1fr; gap: 6px 10px; align-items: center; }
+    .grid label { color: var(--muted); }
+    .grid .wide { grid-column: 1 / -1; }
+    input[type=text], input[type=number], textarea {
+        font: inherit;
+        color: var(--text);
+        background: var(--input-bg);
+        border: 1px solid var(--border);
+        border-radius: 5px;
+        padding: 4px 6px;
+        width: 100%;
+        user-select: text;
+    }
+    input[type=number] { width: 110px; }
+    textarea { font-family: Consolas, monospace; font-size: 12px; height: 80px; resize: vertical; }
+    .check { display: flex; align-items: center; gap: 6px; color: var(--text) !important; }
+    .folders {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+        gap: 2px 10px;
+        max-height: 220px;
+        overflow-y: auto;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 6px 8px;
+    }
+    .hint { color: var(--muted); font-size: 12px; }
+    .error-text { color: var(--bad); font-weight: 600; }
+    .footer { display: flex; justify-content: flex-end; align-items: center; gap: 8px; }
+
+    .panes { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+    .pane { display: flex; flex-direction: column; gap: 6px; min-height: 0; padding: 8px; }
+    .pane-head { display: flex; align-items: center; gap: 6px; }
+    .pane-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    button.small { padding: 3px 8px; }
+    .files {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: var(--input-bg);
+        font-family: Consolas, monospace;
+        font-size: 12px;
+        outline: none;
+    }
+    .files:focus { border-color: var(--accent); }
+    .frow { display: grid; grid-template-columns: minmax(0, 1fr) 62px 76px; gap: 6px; padding: 1px 6px; white-space: nowrap; }
+    .frow > span { overflow: hidden; text-overflow: ellipsis; }
+    .frow .size, .frow .time { text-align: right; color: var(--muted); }
+    .frow.dir .name { font-weight: 600; color: var(--dir); }
+    .frow.dotfile .name { color: var(--dot); }
+    .frow.link .name { color: var(--muted); font-style: italic; }
+    .frow.sel { background: var(--accent); color: #fff; }
+    .frow.sel .name, .frow.sel .size, .frow.sel .time { color: #fff; }
+    .pane-foot { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+    .pane-error { color: var(--bad); font-size: 12px; }
+    .xfer-msg.bad { color: var(--bad); }
+    .dialog.narrow { max-width: 420px; }
+    .menu {
+        position: fixed;
+        z-index: 10;
+        min-width: 170px;
+        display: flex;
+        flex-direction: column;
+        padding: 4px;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        box-shadow: 0 4px 16px var(--shade);
+    }
+    .menu button {
+        display: flex;
+        justify-content: space-between;
+        gap: 24px;
+        border: none;
+        border-radius: 4px;
+        padding: 4px 10px;
+        text-align: left;
+        background: transparent;
+    }
+    .menu button:hover:not(:disabled) { background: var(--accent); color: #fff; }
+    .menu button:hover:not(:disabled) .key { color: #fff; }
+    .menu .key { color: var(--muted); }
+    .menu hr { border: none; border-top: 1px solid var(--border); margin: 4px 2px; width: auto; }
+    .log .down { color: var(--ok); }
+</style>
+</head>
+<body>
+<div id="mainView" class="view">
+    <div class="panel">
+        <div class="status">
+            <div id="dot" class="dot"></div>
+            <div class="grow">
+                <div id="state" class="state">Starting…</div>
+                <div id="reason" class="reason"></div>
+            </div>
+            <div class="buttons">
+                <button id="reconnect" class="hidden">Reconnect now</button>
+                <button id="pause">Pause</button>
+                <button id="full" class="primary">Full sync now</button>
+                <button id="openTransfer">Transfer</button>
+                <button id="openSettings">Settings</button>
+            </div>
+        </div>
+        <div id="paths" class="paths"></div>
+    </div>
+
+    <div id="banner" class="panel banner hidden">
+        <div class="row">
+            <div><b id="bannerText"></b> <span id="bannerSource" class="muted"></span></div>
+            <button id="openReview">Review</button>
+        </div>
+    </div>
+
+    <div class="panel">
+        <div class="row">
+            <div id="label" class="progress-label">Up to date</div>
+            <div class="counters"><span id="counters"></span><span id="errorsSep" class="hidden"> · </span><span id="errorsLink" class="errors hidden" title="Show the errors"></span></div>
+        </div>
+        <div class="bar"><div id="fill" class="fill"></div></div>
+    </div>
+
+    <div id="log" class="panel log"></div>
+</div>
+
+<div id="settingsView" class="view settings hidden">
+    <div class="panel">
+        <h3>Connection</h3>
+        <div class="grid">
+            <label for="host">Host</label><input id="host" type="text">
+            <label for="port">Port</label><input id="port" type="number" min="1" max="65535">
+            <label for="user">User</label><input id="user" type="text">
+            <label for="localDir">Local folder</label><input id="localDir" type="text">
+            <label for="remoteDir">Remote folder</label><input id="remoteDir" type="text">
+            <label for="knownHosts">known_hosts file</label><input id="knownHosts" type="text">
+            <label for="keepaliveSeconds">Keepalive every (s)</label><input id="keepaliveSeconds" type="number" min="1">
+            <label for="keepaliveTimeoutSeconds">Server down after (s)</label><input id="keepaliveTimeoutSeconds" type="number" min="1">
+        </div>
+    </div>
+
+    <div class="panel">
+        <h3>Transfer</h3>
+        <div class="grid">
+            <label for="exclude">Exclude masks</label>
+            <textarea id="exclude"></textarea>
+            <span></span><span class="hint">One per line. A trailing / means a folder at any depth, for example vendor/.</span>
+            <label for="textMask">Text files (CRLF → LF)</label>
+            <textarea id="textMask"></textarea>
+            <label for="changeDelayMs">Change delay (ms)</label><input id="changeDelayMs" type="number" min="1">
+            <label for="parallelUploads">Parallel uploads</label><input id="parallelUploads" type="number" min="1" max="32">
+            <label for="parallelChecks">Parallel folder checks</label><input id="parallelChecks" type="number" min="1" max="64">
+            <span></span><label class="check"><input id="syncOnStart" type="checkbox"> Full sync on start</label>
+            <span></span><label class="check"><input id="preserveTime" type="checkbox"> Keep modification times</label>
+            <span></span><label class="check"><input id="skipGitSymlinks" type="checkbox"> Do not upload git symlinks</label>
+            <span></span><span class="hint">On Windows a git symlink is a text file that holds the target. Uploading it writes that text into the file the server symlink points at.</span>
+            <span></span><label class="check"><input id="createSymlinks" type="checkbox"> Create missing git symlinks on the server</label>
+        </div>
+    </div>
+
+    <div class="panel">
+        <h3>Deletes on the server</h3>
+        <div class="grid">
+            <span></span><label class="check"><input id="deleteEnabled" type="checkbox"> Delete server files that main no longer has</label>
+            <label>Folders to delete from</label>
+            <div class="buttons">
+                <button id="foldersAll" type="button">All</button>
+                <button id="foldersNone" type="button">None</button>
+            </div>
+            <div id="folders" class="folders wide"></div>
+            <label for="addFolder">Add a folder</label>
+            <div class="buttons">
+                <input id="addFolder" type="text" placeholder="Top-level folder that only the server has">
+                <button id="addFolderButton" type="button">Add</button>
+            </div>
+            <span></span><label class="check"><input id="deleteRootFiles" type="checkbox"> Also delete files in the top folder</label>
+            <span></span><label class="check"><input id="protectGitignored" type="checkbox"> Never delete files that main's .gitignore matches</label>
+            <span></span><span class="hint">This protects server-written config files, build output and caches. Keep it on.</span>
+            <label for="deleteProtect">Never delete (paths)</label>
+            <textarea id="deleteProtect"></textarea>
+            <span></span><span class="hint">One path per line, from the top folder. Covers the path and everything under it.</span>
+            <label for="deleteConfirmOver">Ask before deleting more than</label>
+            <div><input id="deleteConfirmOver" type="number" min="0"> <span class="hint">files at once (0 = always ask)</span></div>
+            <span></span><span class="hint">Server files found by a full sync are always held for review.</span>
+        </div>
+    </div>
+
+    <div class="footer">
+        <span id="settingsError" class="error-text grow"></span>
+        <span id="configPath" class="hint grow"></span>
+        <button id="cancelSettings">Cancel</button>
+        <button id="saveSettings" class="primary">Save and restart</button>
+    </div>
+</div>
+
+<div id="transferView" class="view hidden">
+    <div class="panes">
+        <div class="panel pane">
+            <div class="pane-head">
+                <div class="pane-title grow">Local</div>
+                <button id="localNew" class="small">New folder</button>
+                <button id="localUp" class="small" title="Up one folder">Up</button>
+                <button id="localRefresh" class="small">Refresh</button>
+            </div>
+            <input id="localPath" type="text" spellcheck="false">
+            <div id="localFiles" class="files" tabindex="0"></div>
+            <div id="localError" class="pane-error"></div>
+            <div class="pane-foot">
+                <button id="localDelete" class="small" title="Move the selection to the Recycle Bin (Delete key)">Delete</button>
+                <span id="localFoot" class="grow"></span>
+                <button id="uploadButton" class="primary small" title="Copy the local selection to the server folder">Upload →</button>
+            </div>
+        </div>
+        <div class="panel pane">
+            <div class="pane-head">
+                <div id="remoteTitle" class="pane-title grow">Server</div>
+                <button id="remoteNew" class="small">New folder</button>
+                <button id="remoteUp" class="small" title="Up one folder">Up</button>
+                <button id="remoteRefresh" class="small">Refresh</button>
+            </div>
+            <input id="remotePath" type="text" spellcheck="false">
+            <div id="remoteFiles" class="files" tabindex="0"></div>
+            <div id="remoteError" class="pane-error"></div>
+            <div class="pane-foot">
+                <button id="downloadButton" class="primary small" title="Copy the server selection to the local folder">← Download</button>
+                <span id="remoteFoot" class="grow"></span>
+                <button id="remoteDelete" class="small" title="Delete the selection on the server (Delete key)">Delete</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="panel">
+        <div class="row">
+            <div id="xferLabel" class="xfer-msg grow">Select files, then Upload or Download.</div>
+            <div class="counters"><span id="xferErrorsLink" class="errors hidden" title="Show the errors"></span></div>
+            <button id="xferCancel" class="hidden">Cancel</button>
+            <button id="closeTransfer">Close</button>
+        </div>
+        <div class="bar"><div id="xferFill" class="fill"></div></div>
+    </div>
+</div>
+
+<div id="existsOverlay" class="overlay hidden">
+    <div class="dialog">
+        <h2 id="existsTitle"></h2>
+        <div id="existsSub" class="muted"></div>
+        <div id="existsList" class="list"></div>
+        <div class="footer">
+            <button id="existsCancel">Cancel</button>
+            <button id="existsSkip">Skip existing</button>
+            <button id="existsOverwrite" class="danger">Overwrite all</button>
+        </div>
+    </div>
+</div>
+
+<div id="ctxMenu" class="menu hidden">
+    <button id="ctxOpen">Open</button>
+    <button id="ctxRename">Rename<span class="key">F2</span></button>
+    <button id="ctxDelete">Delete<span class="key">Del</span></button>
+    <hr>
+    <button id="ctxNew">New folder</button>
+</div>
+
+<div id="nameOverlay" class="overlay hidden">
+    <div class="dialog narrow">
+        <h2 id="nameTitle"></h2>
+        <div id="nameWhere" class="muted"></div>
+        <input id="nameInput" type="text" spellcheck="false">
+        <div id="nameError" class="error-text"></div>
+        <div class="footer">
+            <button id="nameCancel">Cancel</button>
+            <button id="nameOk" class="primary"></button>
+        </div>
+    </div>
+</div>
+
+<div id="deleteOverlay" class="overlay hidden">
+    <div class="dialog">
+        <h2 id="deleteTitle"></h2>
+        <div id="deleteSub" class="muted"></div>
+        <div id="deleteList" class="list"></div>
+        <div class="footer">
+            <button id="deleteCancel">Cancel</button>
+            <button id="deleteConfirm" class="danger"></button>
+        </div>
+    </div>
+</div>
+
+<div id="reviewOverlay" class="overlay hidden">
+    <div class="dialog">
+        <h2 id="reviewTitle"></h2>
+        <div id="reviewSub" class="muted"></div>
+        <div id="reviewList" class="list"></div>
+        <div class="footer">
+            <button id="closeReview">Close</button>
+            <button id="discardReview">Discard</button>
+            <button id="approveReview" class="danger">Delete</button>
+        </div>
+    </div>
+</div>
+
+<div id="errorsOverlay" class="overlay hidden">
+    <div class="dialog">
+        <h2 id="errorsTitle">Errors</h2>
+        <div id="errorsList" class="list"></div>
+        <div class="footer">
+            <button id="clearErrors">Clear</button>
+            <button id="closeErrors" class="primary">Close</button>
+        </div>
+    </div>
+</div>
+
+<script>
+    const $ = (id) => document.getElementById(id);
+    let paused = false;
+    let last = null;
+
+    const numberFields = ["port", "keepaliveSeconds", "keepaliveTimeoutSeconds", "changeDelayMs",
+        "parallelUploads", "parallelChecks", "deleteConfirmOver"];
+    const textFields = ["host", "user", "localDir", "remoteDir", "knownHosts"];
+    const listFields = ["exclude", "textMask", "deleteProtect"];
+    const boolFields = ["syncOnStart", "preserveTime", "skipGitSymlinks", "createSymlinks",
+        "deleteEnabled", "deleteRootFiles", "protectGitignored"];
+
+    $("pause").onclick = () => window.devsyncPause(!paused);
+    $("full").onclick = () => window.devsyncFullSync();
+    $("reconnect").onclick = () => window.devsyncReconnect();
+    $("openSettings").onclick = openSettings;
+    $("cancelSettings").onclick = closeSettings;
+    $("saveSettings").onclick = saveSettings;
+    $("foldersAll").onclick = () => setAllFolders(true);
+    $("foldersNone").onclick = () => setAllFolders(false);
+    $("openReview").onclick = openReview;
+    $("closeReview").onclick = () => $("reviewOverlay").classList.add("hidden");
+    $("discardReview").onclick = () => {
+        window.devsyncDiscardDeletes();
+        $("reviewOverlay").classList.add("hidden");
+    };
+    $("approveReview").onclick = () => {
+        window.devsyncApproveDeletes();
+        $("reviewOverlay").classList.add("hidden");
+    };
+
+    function formatBytes(n) {
+        if (n >= 1048576) {
+            return (n / 1048576).toFixed(1) + " MB";
+        }
+        if (n >= 1024) {
+            return (n / 1024).toFixed(1) + " KB";
+        }
+        return n + " B";
+    }
+
+    function plural(n, word) {
+        let text = n.toLocaleString() + " " + word;
+        if (n !== 1) {
+            text += "s";
+        }
+        return text;
+    }
+
+    function setBar(fraction, kind) {
+        if (fraction < 0) {
+            fraction = 0;
+        }
+        if (fraction > 1) {
+            fraction = 1;
+        }
+        $("fill").style.width = (fraction * 100).toFixed(1) + "%";
+        $("fill").classList.toggle("checking", kind === "checking");
+        $("fill").classList.toggle("deleting", kind === "deleting");
+    }
+
+    window.devsyncUpdate = (s) => {
+        last = s;
+        paused = s.paused;
+
+        let dotClass = s.state;
+        let stateText = "Connected";
+        if (s.state === "connecting") {
+            stateText = "Connecting…";
+        } else if (s.state === "offline") {
+            stateText = "Offline";
+            if (s.retryIn > 0) {
+                stateText += " – retrying in " + s.retryIn + " s";
+            }
+        }
+        if (s.paused) {
+            stateText += " (paused)";
+            if (s.state === "connected") {
+                dotClass = "paused";
+            }
+        }
+        $("dot").className = "dot " + dotClass;
+        $("state").textContent = stateText;
+        if (s.state === "offline") {
+            $("reason").textContent = s.reason;
+        } else {
+            $("reason").textContent = "";
+        }
+        $("paths").textContent = s.localDir + "  →  " + s.host + ":" + s.remoteDir;
+
+        $("pause").textContent = "Pause";
+        if (s.paused) {
+            $("pause").textContent = "Resume";
+        }
+        $("full").disabled = s.state !== "connected" || s.paused || s.checking || s.fullQueued;
+        $("reconnect").classList.toggle("hidden", s.state !== "offline");
+
+        if (s.reviewCount > 0 || s.reviewDirs > 0) {
+            $("banner").classList.remove("hidden");
+            if (s.reviewCount > 0) {
+                $("bannerText").textContent = plural(s.reviewCount, "file") + " to delete on the server";
+            } else {
+                $("bannerText").textContent = plural(s.reviewDirs, "empty folder") + " to remove on the server";
+            }
+            $("bannerSource").textContent = "(found by " + s.reviewSource + ")";
+        } else {
+            $("banner").classList.add("hidden");
+        }
+
+        let label = "Up to date";
+        if (s.checking) {
+            label = "Checking folders " + s.checkDone.toLocaleString() + " of " + s.checkTotal.toLocaleString();
+            setBar(s.checkDone / Math.max(s.checkTotal, 1), "checking");
+        } else if (s.deleting) {
+            label = "Deleting " + s.deleteDone.toLocaleString() + " of " + plural(s.deleteTotal, "file");
+            setBar(s.deleteDone / Math.max(s.deleteTotal, 1), "deleting");
+        } else if (s.state === "connected" && !s.paused && s.filesTotal > 0) {
+            label = "Uploading " + s.filesDone.toLocaleString() + " of " + plural(s.filesTotal, "file") + " · " + formatBytes(s.bytesDone);
+            setBar(s.filesDone / s.filesTotal, "");
+        } else {
+            if (s.pending > 0) {
+                if (s.paused) {
+                    label = "Paused – " + plural(s.pending, "change") + " waiting";
+                } else if (s.state !== "connected") {
+                    label = plural(s.pending, "change") + " waiting for the server";
+                } else {
+                    label = plural(s.pending, "change") + " waiting";
+                }
+            }
+            setBar(0, "");
+        }
+        $("label").textContent = label;
+
+        let counters = s.uploaded.toLocaleString() + " uploaded";
+        if (s.deleteEnabled) {
+            counters += " · " + s.deleted.toLocaleString() + " deleted";
+        }
+        $("counters").textContent = counters;
+        // The link stays in the page: replacing it every 250 ms dropped clicks
+        // that started on the old element and ended on the new one.
+        if (s.errors > 0) {
+            $("errorsLink").textContent = plural(s.errors, "error");
+            $("errorsSep").classList.remove("hidden");
+            $("errorsLink").classList.remove("hidden");
+        } else {
+            $("errorsSep").classList.add("hidden");
+            $("errorsLink").classList.add("hidden");
+        }
+
+        if (s.log && s.log.length) {
+            const log = $("log");
+            const atTop = log.scrollTop < 4;
+            for (const entry of s.log) {
+                const row = document.createElement("div");
+                const t = document.createElement("span");
+                t.className = "t";
+                t.textContent = entry.time;
+                const text = document.createElement("span");
+                text.className = entry.kind;
+                if (entry.kind === "up") {
+                    text.textContent = "↑ " + entry.text;
+                } else if (entry.kind === "down") {
+                    text.textContent = "↓ " + entry.text;
+                } else if (entry.kind === "del") {
+                    text.textContent = "✕ " + entry.text;
+                } else {
+                    text.textContent = entry.text;
+                }
+                row.title = entry.text;
+                row.appendChild(t);
+                row.appendChild(text);
+                log.insertBefore(row, log.firstChild);
+            }
+            while (log.childElementCount > 500) {
+                log.removeChild(log.lastChild);
+            }
+            if (atTop) {
+                log.scrollTop = 0;
+            }
+        }
+
+        updateTransferView(s);
+    };
+
+    async function openErrors() {
+        const list = await window.devsyncErrors();
+        $("errorsTitle").textContent = plural(list.length, "error");
+        $("errorsList").textContent = list.map((e) => e.time + "  " + e.text).join("\n");
+        $("errorsOverlay").classList.remove("hidden");
+    }
+
+    $("errorsLink").onclick = openErrors;
+    $("closeErrors").onclick = () => $("errorsOverlay").classList.add("hidden");
+    $("clearErrors").onclick = () => {
+        window.devsyncClearErrors();
+        $("errorsOverlay").classList.add("hidden");
+    };
+
+    async function openReview() {
+        const list = await window.devsyncReviewList();
+        let files = 0;
+        let dirs = 0;
+        for (const p of list) {
+            if (p.endsWith("/")) {
+                dirs++;
+            } else {
+                files++;
+            }
+        }
+        let sub = "Main does not have these files. They are in folders on the delete list, and .gitignore rules do not protect them.";
+        if (dirs > 0) {
+            sub += " Then " + plural(dirs, "folder") + " that main does not have are removed.";
+        }
+        if (files > 0) {
+            $("reviewTitle").textContent = "Delete " + plural(files, "file") + " on the server?";
+            $("approveReview").textContent = "Delete " + plural(files, "file");
+        } else {
+            $("reviewTitle").textContent = "Remove " + plural(dirs, "empty folder") + " on the server?";
+            $("approveReview").textContent = "Remove " + plural(dirs, "folder");
+            sub = "Main does not have these folders, and nothing that must stay is inside them.";
+        }
+        $("reviewSub").textContent = sub;
+        $("reviewList").textContent = list.join("\n");
+        $("approveReview").disabled = list.length === 0;
+        $("reviewOverlay").classList.remove("hidden");
+    }
+
+    async function openSettings() {
+        const p = await window.devsyncGetSettings();
+        const c = p.config;
+        for (const f of textFields) {
+            $(f).value = c[f] || "";
+        }
+        for (const f of numberFields) {
+            $(f).value = c[f];
+        }
+        for (const f of listFields) {
+            $(f).value = (c[f] || []).join("\n");
+        }
+        for (const f of boolFields) {
+            $(f).checked = !!c[f];
+        }
+        const chosen = new Set((c.deleteDirs || []).map((d) => d.toLowerCase()));
+        $("folders").textContent = "";
+        for (const name of p.folders) {
+            addFolderBox(name, chosen.has(name.toLowerCase()));
+        }
+        $("addFolder").value = "";
+        $("configPath").textContent = p.configPath;
+        $("settingsError").textContent = "";
+        $("mainView").classList.add("hidden");
+        $("settingsView").classList.remove("hidden");
+    }
+
+    function closeSettings() {
+        $("settingsView").classList.add("hidden");
+        $("mainView").classList.remove("hidden");
+    }
+
+    function addFolderBox(name, checked) {
+        const label = document.createElement("label");
+        label.className = "check";
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.value = name;
+        input.checked = checked;
+        label.appendChild(input);
+        label.appendChild(document.createTextNode(" " + name));
+        $("folders").appendChild(label);
+    }
+
+    $("addFolderButton").onclick = () => {
+        const name = $("addFolder").value.trim().replace(/^[\/\\]+|[\/\\]+$/g, "");
+        if (name === "" || /[\/\\]/.test(name)) {
+            $("settingsError").textContent = "Enter one top-level folder name, without slashes.";
+            return;
+        }
+        for (const input of $("folders").querySelectorAll("input")) {
+            if (input.value.toLowerCase() === name.toLowerCase()) {
+                input.checked = true;
+                $("addFolder").value = "";
+                return;
+            }
+        }
+        addFolderBox(name, true);
+        $("addFolder").value = "";
+        $("settingsError").textContent = "";
+    };
+
+    function setAllFolders(on) {
+        for (const input of $("folders").querySelectorAll("input")) {
+            input.checked = on;
+        }
+    }
+
+    async function saveSettings() {
+        const c = {};
+        for (const f of textFields) {
+            c[f] = $(f).value.trim();
+        }
+        for (const f of numberFields) {
+            c[f] = parseInt($(f).value, 10) || 0;
+        }
+        for (const f of listFields) {
+            c[f] = $(f).value.split("\n").map((s) => s.trim()).filter((s) => s !== "");
+        }
+        for (const f of boolFields) {
+            c[f] = $(f).checked;
+        }
+        c.deleteDirs = [];
+        for (const input of $("folders").querySelectorAll("input")) {
+            if (input.checked) {
+                c.deleteDirs.push(input.value);
+            }
+        }
+        $("saveSettings").disabled = true;
+        $("settingsError").textContent = "";
+        const err = await window.devsyncSaveSettings(JSON.stringify(c));
+        if (err) {
+            $("settingsError").textContent = err;
+            $("saveSettings").disabled = false;
+            return;
+        }
+        $("configPath").textContent = "Saved. Restarting…";
+    }
+
+    // Calls that wait for the server return at once; Go answers later through
+    // devsyncReply with the id.
+    let nextCall = 1;
+    const calls = {};
+
+    window.devsyncReply = (id, data, err) => {
+        const c = calls[id];
+        if (!c) {
+            return;
+        }
+        delete calls[id];
+        if (err) {
+            c.reject(err);
+        } else {
+            c.resolve(data);
+        }
+    };
+
+    function call(name, ...args) {
+        return new Promise((resolve, reject) => {
+            const id = nextCall++;
+            calls[id] = { resolve, reject };
+            window[name](id, ...args);
+        });
+    }
+
+    const panes = {
+        local: { side: "local", list: "devsyncListLocal", dir: "", parent: "", entries: [], selected: new Set(), anchor: -1, seq: 0 },
+        remote: { side: "remote", list: "devsyncListRemote", dir: "", parent: "", entries: [], selected: new Set(), anchor: -1, seq: 0 },
+    };
+    let planning = false;
+    let xferMsg = "Select files, then Upload or Download.";
+    let xferMsgBad = false;
+    let xferDst = null;
+
+    function el(pane, suffix) {
+        return $(pane.side + suffix);
+    }
+
+    // Like ls: the time for this year, the year for older files. The full
+    // date is in the row tooltip.
+    function formatTime(sec) {
+        const d = new Date(sec * 1000);
+        const p = (n) => String(n).padStart(2, "0");
+        if (d.getFullYear() !== new Date().getFullYear()) {
+            return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
+        }
+        return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+    }
+
+    function formatFullTime(sec) {
+        return new Date(sec * 1000).toLocaleString();
+    }
+
+    function setXferMsg(text, bad) {
+        xferMsg = text;
+        xferMsgBad = bad;
+        if (!last || !last.xfer.active) {
+            $("xferLabel").textContent = xferMsg;
+            $("xferLabel").classList.toggle("bad", xferMsgBad);
+        }
+    }
+
+    async function loadPane(pane, dir, name) {
+        const seq = ++pane.seq;
+        el(pane, "Error").textContent = "";
+        let res;
+        try {
+            res = await call(pane.list, dir, name);
+        } catch (err) {
+            if (seq === pane.seq) {
+                el(pane, "Error").textContent = String(err);
+            }
+            return;
+        }
+        if (seq !== pane.seq) {
+            return;
+        }
+        const keep = new Set();
+        if (res.dir === pane.dir) {
+            for (const e of res.entries) {
+                if (pane.selected.has(e.name)) {
+                    keep.add(e.name);
+                }
+            }
+        }
+        pane.dir = res.dir;
+        pane.parent = res.parent;
+        pane.entries = res.entries;
+        pane.selected = keep;
+        pane.anchor = -1;
+        el(pane, "Path").value = res.dir;
+        renderPane(pane);
+    }
+
+    function makeRow(name, size, time, cls, index) {
+        const row = document.createElement("div");
+        row.className = cls;
+        row.dataset.index = index;
+        for (const [text, part] of [[name, "name"], [size, "size"], [time, "time"]]) {
+            const span = document.createElement("span");
+            span.className = part;
+            span.textContent = text;
+            row.appendChild(span);
+        }
+        return row;
+    }
+
+    function renderPane(pane) {
+        const box = el(pane, "Files");
+        box.textContent = "";
+        if (pane.parent) {
+            const up = makeRow("..", "", "", "frow dir", -1);
+            up.title = pane.parent;
+            box.appendChild(up);
+        }
+        pane.entries.forEach((e, i) => {
+            let cls = "frow";
+            let name = e.name;
+            let size = "";
+            if (e.dir) {
+                cls += " dir";
+                name += "/";
+            } else if (e.link) {
+                cls += " link";
+                name += "@";
+            } else {
+                size = formatBytes(e.size);
+            }
+            // Dot folders keep the folder weight but take the dot color.
+            if (e.name.startsWith(".")) {
+                cls += " dotfile";
+            }
+            const row = makeRow(name, size, formatTime(e.mtime), cls, i);
+            row.title = e.name + "\n" + formatFullTime(e.mtime);
+            if (e.size > 0) {
+                row.title += "\n" + e.size.toLocaleString() + " bytes";
+            }
+            if (e.link) {
+                row.title += " (symlink or junction; transfers skip it)";
+            }
+            box.appendChild(row);
+        });
+        paintSelection(pane);
+    }
+
+    function paintSelection(pane) {
+        for (const row of el(pane, "Files").children) {
+            const i = Number(row.dataset.index);
+            let on = false;
+            if (i >= 0) {
+                on = pane.selected.has(pane.entries[i].name);
+            }
+            row.classList.toggle("sel", on);
+        }
+        let foot = plural(pane.entries.length, "item");
+        if (pane.selected.size > 0) {
+            let bytes = 0;
+            let dirs = 0;
+            for (const e of pane.entries) {
+                if (!pane.selected.has(e.name)) {
+                    continue;
+                }
+                if (e.dir) {
+                    dirs++;
+                }
+                bytes += e.size;
+            }
+            foot = pane.selected.size.toLocaleString() + " of " + foot + " selected · " + formatBytes(bytes);
+            if (dirs > 0) {
+                foot += " + " + plural(dirs, "folder");
+            }
+        }
+        el(pane, "Foot").textContent = foot;
+        updateXferButtons();
+    }
+
+    function rowIndex(ev) {
+        const row = ev.target.closest(".frow");
+        if (!row) {
+            return null;
+        }
+        return Number(row.dataset.index);
+    }
+
+    function onRowClick(pane, ev) {
+        const i = rowIndex(ev);
+        if (i === null) {
+            if (!ev.ctrlKey && !ev.shiftKey) {
+                pane.selected.clear();
+                paintSelection(pane);
+            }
+            return;
+        }
+        if (i < 0) {
+            return;
+        }
+        const name = pane.entries[i].name;
+        if (ev.shiftKey && pane.anchor >= 0) {
+            if (!ev.ctrlKey) {
+                pane.selected.clear();
+            }
+            const from = Math.min(pane.anchor, i);
+            const to = Math.max(pane.anchor, i);
+            for (let k = from; k <= to; k++) {
+                pane.selected.add(pane.entries[k].name);
+            }
+        } else if (ev.ctrlKey) {
+            if (pane.selected.has(name)) {
+                pane.selected.delete(name);
+            } else {
+                pane.selected.add(name);
+            }
+            pane.anchor = i;
+        } else {
+            pane.selected = new Set([name]);
+            pane.anchor = i;
+        }
+        paintSelection(pane);
+    }
+
+    function onRowDblClick(pane, ev) {
+        const i = rowIndex(ev);
+        if (i === null) {
+            return;
+        }
+        if (i < 0) {
+            goUp(pane);
+            return;
+        }
+        const e = pane.entries[i];
+        // A link may point at a folder; the listing says if it does not.
+        if (e.dir || e.link) {
+            loadPane(pane, pane.dir, e.name);
+        }
+    }
+
+    function goUp(pane) {
+        if (pane.parent) {
+            loadPane(pane, pane.parent, "");
+        }
+    }
+
+    for (const pane of Object.values(panes)) {
+        el(pane, "Files").addEventListener("click", (ev) => onRowClick(pane, ev));
+        el(pane, "Files").addEventListener("dblclick", (ev) => onRowDblClick(pane, ev));
+        el(pane, "Files").addEventListener("keydown", (ev) => {
+            if (ev.ctrlKey && ev.key.toLowerCase() === "a") {
+                ev.preventDefault();
+                pane.selected = new Set(pane.entries.map((e) => e.name));
+                paintSelection(pane);
+            } else if (ev.key === "Backspace") {
+                ev.preventDefault();
+                goUp(pane);
+            } else if (ev.key === "Delete" && !el(pane, "Delete").disabled) {
+                ev.preventDefault();
+                deleteSelection(pane);
+            } else if (ev.key === "F2" && pane.selected.size === 1 && !isBusy()) {
+                ev.preventDefault();
+                renameSelection(pane);
+            }
+        });
+        el(pane, "Files").addEventListener("contextmenu", (ev) => onContextMenu(pane, ev));
+        el(pane, "Files").addEventListener("scroll", hideMenu);
+        el(pane, "Delete").onclick = () => deleteSelection(pane);
+        el(pane, "New").onclick = () => newFolder(pane);
+        el(pane, "Path").addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter") {
+                loadPane(pane, el(pane, "Path").value, "");
+            }
+        });
+        el(pane, "Up").onclick = () => goUp(pane);
+        el(pane, "Refresh").onclick = () => loadPane(pane, pane.dir, "");
+    }
+
+    function isBusy() {
+        if (planning) {
+            return true;
+        }
+        return !!(last && last.xfer.active);
+    }
+
+    function updateXferButtons() {
+        const busy = isBusy();
+        $("localNew").disabled = busy || !panes.local.dir;
+        $("remoteNew").disabled = busy || !panes.remote.dir;
+        $("uploadButton").disabled = busy || panes.local.selected.size === 0 || !panes.remote.dir;
+        $("downloadButton").disabled = busy || panes.remote.selected.size === 0 || !panes.local.dir;
+        $("localDelete").disabled = busy || panes.local.selected.size === 0;
+        $("remoteDelete").disabled = busy || panes.remote.selected.size === 0;
+    }
+
+    // askName shows the name dialog. submit gets the name and returns an
+    // error message, or "" to close the dialog.
+    function askName(title, where, initial, okLabel, submit) {
+        $("nameTitle").textContent = title;
+        $("nameWhere").textContent = where;
+        $("nameOk").textContent = okLabel;
+        $("nameError").textContent = "";
+        $("nameInput").value = initial;
+        $("nameOverlay").classList.remove("hidden");
+        $("nameInput").focus();
+        // Like Explorer: select the name without its extension.
+        let end = initial.length;
+        const dot = initial.lastIndexOf(".");
+        if (dot > 0) {
+            end = dot;
+        }
+        $("nameInput").setSelectionRange(0, end);
+
+        const close = () => {
+            $("nameOverlay").classList.add("hidden");
+            $("nameInput").onkeydown = null;
+        };
+        const ok = async () => {
+            const name = $("nameInput").value.trim();
+            if (name === "" || /[\/\\]/.test(name)) {
+                $("nameError").textContent = "Enter a name without slashes.";
+                return;
+            }
+            $("nameOk").disabled = true;
+            const err = await submit(name);
+            $("nameOk").disabled = false;
+            if (err) {
+                $("nameError").textContent = err;
+                return;
+            }
+            close();
+        };
+        $("nameOk").onclick = ok;
+        $("nameCancel").onclick = close;
+        $("nameInput").onkeydown = (ev) => {
+            if (ev.key === "Enter") {
+                ok();
+            } else if (ev.key === "Escape") {
+                close();
+            }
+        };
+    }
+
+    async function runNameCall(pane, fn, args, select) {
+        try {
+            await call(fn, pane.side === "remote", pane.dir, ...args);
+        } catch (err) {
+            return String(err);
+        }
+        pane.selected = new Set([select]);
+        await loadPane(pane, pane.dir, "");
+        el(pane, "Files").focus();
+        return "";
+    }
+
+    function newFolder(pane) {
+        hideMenu();
+        if (isBusy() || !pane.dir) {
+            return;
+        }
+        askName("New folder", "In " + pane.dir, "", "Create", (name) => runNameCall(pane, "devsyncMakeDir", [name], name));
+    }
+
+    function renameSelection(pane) {
+        hideMenu();
+        if (isBusy() || pane.selected.size !== 1) {
+            return;
+        }
+        const oldName = [...pane.selected][0];
+        askName("Rename", "In " + pane.dir, oldName, "Rename", (name) => {
+            if (name === oldName) {
+                return Promise.resolve("The name did not change.");
+            }
+            return runNameCall(pane, "devsyncRename", [oldName, name], name);
+        });
+    }
+
+    let menuPane = null;
+
+    function hideMenu() {
+        $("ctxMenu").classList.add("hidden");
+        menuPane = null;
+    }
+
+    function onContextMenu(pane, ev) {
+        ev.preventDefault();
+        const i = rowIndex(ev);
+        if (i !== null && i >= 0) {
+            // Like Explorer: a right-click outside the selection selects that row.
+            const name = pane.entries[i].name;
+            if (!pane.selected.has(name)) {
+                pane.selected = new Set([name]);
+                pane.anchor = i;
+                paintSelection(pane);
+            }
+        } else {
+            pane.selected.clear();
+            paintSelection(pane);
+        }
+        el(pane, "Files").focus();
+
+        const busy = isBusy();
+        let openable = false;
+        if (pane.selected.size === 1) {
+            const e = pane.entries.find((x) => pane.selected.has(x.name));
+            openable = !!e && (e.dir || e.link);
+        }
+        $("ctxOpen").classList.toggle("hidden", !openable);
+        $("ctxRename").disabled = busy || pane.selected.size !== 1;
+        $("ctxDelete").disabled = busy || pane.selected.size === 0;
+        $("ctxNew").disabled = busy || !pane.dir;
+        menuPane = pane;
+
+        const menu = $("ctxMenu");
+        menu.classList.remove("hidden");
+        let x = ev.clientX;
+        let y = ev.clientY;
+        if (x + menu.offsetWidth > window.innerWidth - 4) {
+            x = window.innerWidth - menu.offsetWidth - 4;
+        }
+        if (y + menu.offsetHeight > window.innerHeight - 4) {
+            y = window.innerHeight - menu.offsetHeight - 4;
+        }
+        menu.style.left = x + "px";
+        menu.style.top = y + "px";
+    }
+
+    $("ctxOpen").onclick = () => {
+        const pane = menuPane;
+        hideMenu();
+        if (pane && pane.selected.size === 1) {
+            loadPane(pane, pane.dir, [...pane.selected][0]);
+        }
+    };
+    $("ctxRename").onclick = () => {
+        const pane = menuPane;
+        if (pane) {
+            renameSelection(pane);
+        }
+    };
+    $("ctxDelete").onclick = () => {
+        const pane = menuPane;
+        hideMenu();
+        if (pane) {
+            deleteSelection(pane);
+        }
+    };
+    $("ctxNew").onclick = () => {
+        const pane = menuPane;
+        if (pane) {
+            newFolder(pane);
+        }
+    };
+    document.addEventListener("mousedown", (ev) => {
+        if (!$("ctxMenu").contains(ev.target)) {
+            hideMenu();
+        }
+    });
+    document.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+            hideMenu();
+        }
+    });
+    window.addEventListener("blur", hideMenu);
+    window.addEventListener("resize", hideMenu);
+
+    function confirmDelete(plan) {
+        const remote = plan.remote;
+        const items = plural(plan.names.length, "item");
+        let what = plural(plan.files, "file");
+        if (plan.dirs > 0) {
+            what += " in " + plural(plan.dirs, "folder");
+        }
+        if (remote) {
+            $("deleteTitle").textContent = "Delete " + items + " on the server?";
+            $("deleteSub").textContent = "In " + plan.dir + ". That is " + what + " (" + formatBytes(plan.bytes) + "). This cannot be undone.";
+            $("deleteConfirm").textContent = "Delete " + items;
+        } else {
+            $("deleteTitle").textContent = "Move " + items + " to the Recycle Bin?";
+            $("deleteSub").textContent = "In " + plan.dir + ". That is " + what + " (" + formatBytes(plan.bytes) + ").";
+            $("deleteConfirm").textContent = "Move to Recycle Bin";
+        }
+        let list = plan.names.slice(0, 20).join("\n");
+        if (plan.names.length > 20) {
+            list += "\n… and " + (plan.names.length - 20).toLocaleString() + " more";
+        }
+        $("deleteList").textContent = list;
+        $("deleteOverlay").classList.remove("hidden");
+        $("deleteCancel").focus();
+        return new Promise((resolve) => {
+            const done = (yes) => {
+                $("deleteOverlay").classList.add("hidden");
+                resolve(yes);
+            };
+            $("deleteCancel").onclick = () => done(false);
+            $("deleteConfirm").onclick = () => done(true);
+        });
+    }
+
+    async function deleteSelection(pane) {
+        if (pane.selected.size === 0) {
+            return;
+        }
+        planning = true;
+        updateXferButtons();
+        setXferMsg("Checking the selection…", false);
+        let plan;
+        try {
+            plan = await call("devsyncPlanDelete", { remote: pane.side === "remote", dir: pane.dir, names: [...pane.selected] });
+        } catch (err) {
+            planning = false;
+            updateXferButtons();
+            setXferMsg(String(err), true);
+            return;
+        }
+        planning = false;
+        updateXferButtons();
+        setXferMsg("", false);
+        if (!await confirmDelete(plan)) {
+            setXferMsg("Delete cancelled.", false);
+            el(pane, "Files").focus();
+            return;
+        }
+        const err = await window.devsyncStartDelete(plan.id);
+        if (err) {
+            setXferMsg(err, true);
+            return;
+        }
+        xferDst = pane;
+    }
+
+    function askExisting(plan) {
+        let title = plural(plan.existing, "file") + " already exist";
+        if (plan.existing === 1) {
+            title = "1 file already exists";
+        }
+        $("existsTitle").textContent = title;
+        $("existsSub").textContent = "In " + plan.dstDir + ". The selection has " + plural(plan.files, "file") + ".";
+        let list = plan.samples.join("\n");
+        if (plan.existing > plan.samples.length) {
+            list += "\n… and " + (plan.existing - plan.samples.length).toLocaleString() + " more";
+        }
+        $("existsList").textContent = list;
+        $("existsOverlay").classList.remove("hidden");
+        return new Promise((resolve) => {
+            const done = (choice) => {
+                $("existsOverlay").classList.add("hidden");
+                resolve(choice);
+            };
+            $("existsCancel").onclick = () => done(null);
+            $("existsSkip").onclick = () => done("skip");
+            $("existsOverwrite").onclick = () => done("overwrite");
+        });
+    }
+
+    async function transfer(upload) {
+        let src = panes.remote;
+        let dst = panes.local;
+        if (upload) {
+            src = panes.local;
+            dst = panes.remote;
+        }
+        planning = true;
+        updateXferButtons();
+        setXferMsg("Checking the selection…", false);
+        let plan;
+        try {
+            plan = await call("devsyncPlanTransfer", { upload: upload, srcDir: src.dir, names: [...src.selected], dstDir: dst.dir });
+        } catch (err) {
+            planning = false;
+            updateXferButtons();
+            setXferMsg(String(err), true);
+            return;
+        }
+        planning = false;
+        updateXferButtons();
+        if (plan.files === 0) {
+            let text = "Nothing to copy";
+            if (plan.links > 0) {
+                text += ": " + plural(plan.links, "symlink") + " skipped";
+            }
+            setXferMsg(text + ".", false);
+            return;
+        }
+        let overwrite = true;
+        if (plan.existing > 0) {
+            setXferMsg("", false);
+            const choice = await askExisting(plan);
+            if (choice === null) {
+                setXferMsg("Cancelled.", false);
+                return;
+            }
+            overwrite = choice === "overwrite";
+        }
+        const err = await window.devsyncStartTransfer(plan.id, overwrite);
+        if (err) {
+            setXferMsg(err, true);
+            return;
+        }
+        xferDst = dst;
+        setXferMsg("", false);
+    }
+
+    $("uploadButton").onclick = () => transfer(true);
+    $("downloadButton").onclick = () => transfer(false);
+    $("xferCancel").onclick = () => window.devsyncCancelTransfer();
+    $("xferErrorsLink").onclick = openErrors;
+    $("openTransfer").onclick = () => {
+        if (last) {
+            $("remoteTitle").textContent = "Server – " + last.host;
+            $("remoteTitle").title = last.host;
+        }
+        $("mainView").classList.add("hidden");
+        $("transferView").classList.remove("hidden");
+        loadPane(panes.local, panes.local.dir, "");
+        loadPane(panes.remote, panes.remote.dir, "");
+    };
+    $("closeTransfer").onclick = () => {
+        $("transferView").classList.add("hidden");
+        $("mainView").classList.remove("hidden");
+    };
+
+    function updateTransferView(s) {
+        const x = s.xfer;
+        if (x.active) {
+            let label = "";
+            if (x.kind === "upload" || x.kind === "download") {
+                label = "Downloading ";
+                if (x.kind === "upload") {
+                    label = "Uploading ";
+                }
+                label += x.done.toLocaleString() + " of " + plural(x.total, "file") + " · " + formatBytes(x.bytes) + " of " + formatBytes(x.totalBytes);
+            } else if (x.kind === "delete-remote") {
+                label = "Deleting on the server " + x.done.toLocaleString() + " of " + x.total.toLocaleString();
+            } else {
+                label = "Moving " + plural(x.total, "item") + " to the Recycle Bin…";
+            }
+            if (x.cancelling) {
+                label = "Cancelling – " + label;
+            }
+            $("xferLabel").textContent = label;
+            $("xferLabel").classList.remove("bad");
+            $("xferFill").style.width = (100 * x.done / Math.max(x.total, 1)).toFixed(1) + "%";
+            // The shell moves the whole list in one call; it cannot be stopped from here.
+            $("xferCancel").classList.toggle("hidden", x.kind === "delete-local");
+            $("xferCancel").disabled = x.cancelling;
+        } else {
+            $("xferLabel").textContent = xferMsg;
+            $("xferLabel").classList.toggle("bad", xferMsgBad);
+            $("xferFill").style.width = "0";
+            $("xferCancel").classList.add("hidden");
+        }
+
+        // The summary line is the last thing a transfer logs.
+        for (const entry of s.log || []) {
+            if (!entry.text.startsWith("Manual ") || entry.kind === "error") {
+                continue;
+            }
+            setXferMsg(entry.text, entry.kind === "warn");
+            if (xferDst) {
+                loadPane(xferDst, xferDst.dir, "");
+                xferDst = null;
+            }
+        }
+
+        if (s.errors > 0) {
+            $("xferErrorsLink").textContent = plural(s.errors, "error");
+            $("xferErrorsLink").classList.remove("hidden");
+        } else {
+            $("xferErrorsLink").classList.add("hidden");
+        }
+        updateXferButtons();
+    }
+
+    window.addEventListener("DOMContentLoaded", () => window.devsyncReady());
+</script>
+</body>
+</html>
