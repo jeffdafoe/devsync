@@ -46,9 +46,14 @@ var updateAPIBase = "https://api.github.com"
 
 // updateStatus is what the page shows. Available is the newer version, or ""
 // when there is none.
+//
+// Installing is true during the download. Restarting is true from the moment
+// the new exe is in place until this process ends, so the page keeps the
+// button off and says what is going on for the whole time.
 type updateStatus struct {
 	Available  string `json:"available"`
 	Installing bool   `json:"installing"`
+	Restarting bool   `json:"restarting"`
 	Error      string `json:"error"`
 }
 
@@ -140,7 +145,7 @@ func (u *updater) snapshot() updateStatus {
 // nil. A failure leaves the running exe where it was.
 func (u *updater) install() error {
 	u.mu.Lock()
-	if u.status.Available == "" || u.status.Installing {
+	if u.status.Available == "" || u.status.Installing || u.status.Restarting {
 		u.mu.Unlock()
 		return errors.New("no update to install")
 	}
@@ -158,12 +163,26 @@ func (u *updater) install() error {
 	u.status.Installing = false
 	if err != nil {
 		u.status.Error = err.Error()
+	} else {
+		u.status.Restarting = true
 	}
 	u.mu.Unlock()
 	if err != nil {
 		u.log("error", "Update failed: %v; this is still version %s", err, Version)
+	} else {
+		u.log("info", "Version %s is in place. Restarting", version)
 	}
 	return err
+}
+
+// restartFailed is for the case where the new exe is in place but the new
+// process could not be started. The next start by hand runs the new version.
+func (u *updater) restartFailed(err error) {
+	u.mu.Lock()
+	u.status.Restarting = false
+	u.status.Error = "updated, but cannot restart devsync: " + err.Error() + ". Close devsync and start it again."
+	u.mu.Unlock()
+	u.log("warn", "Updated, but cannot restart devsync: %v. Close and start it again.", err)
 }
 
 func findAsset(assets []githubAsset, name string) string {

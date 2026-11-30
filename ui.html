@@ -489,9 +489,18 @@
     $("full").onclick = () => window.devsyncFullSync();
     $("reconnect").onclick = () => window.devsyncReconnect();
     $("openSettings").onclick = () => openSettings();
+    // True from the click until Go reports that the download started, so the
+    // 250 ms status push cannot turn the button on again in between.
+    let updateClicked = false;
     $("installUpdate").onclick = () => {
+        updateClicked = true;
         $("installUpdate").disabled = true;
+        $("installUpdate").textContent = "Downloading…";
         window.devsyncInstallUpdate();
+        // Safety: if Go never reports a start, give the button back.
+        setTimeout(() => {
+            updateClicked = false;
+        }, 5000);
     };
     $("cancelSettings").onclick = closeSettings;
     $("saveSettings").onclick = saveSettings;
@@ -590,16 +599,29 @@
         $("updateBanner").classList.toggle("hidden", !up.available);
         if (up.available) {
             $("updateText").textContent = "Version " + up.available + " is available";
+            // The button itself says what is going on, and stays off from the
+            // click until this window closes.
             let note = "";
+            let button = "Update and restart";
             if (up.installing) {
-                note = "Downloading…";
+                button = "Downloading…";
+            } else if (up.restarting) {
+                button = "Restarting…";
             } else if (up.error) {
                 note = "Update failed: " + up.error;
             } else if (s.xfer.active) {
                 note = "(wait for the transfer to finish)";
             }
+            const busy = up.installing || up.restarting;
+            if (busy) {
+                updateClicked = false;
+            }
+            if (updateClicked) {
+                button = "Downloading…";
+            }
             $("updateNote").textContent = note;
-            $("installUpdate").disabled = up.installing || s.xfer.active;
+            $("installUpdate").textContent = button;
+            $("installUpdate").disabled = busy || updateClicked || s.xfer.active;
         }
 
         let label = "Up to date";

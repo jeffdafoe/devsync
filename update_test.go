@@ -123,6 +123,18 @@ func TestUpdateInstall(t *testing.T) {
 	if _, err := os.Stat(u.exe + ".new"); !os.IsNotExist(err) {
 		t.Fatalf("download file left behind: %v", err)
 	}
+	// From here until the process ends the page shows "Restarting" and a
+	// second click must not start a second install.
+	if st := u.snapshot(); !st.Restarting || st.Installing || st.Error != "" {
+		t.Fatalf("status after install: %+v", st)
+	}
+	if err := u.install(); err == nil {
+		t.Fatal("a second install ran while the restart was pending")
+	}
+	u.restartFailed(os.ErrPermission)
+	if st := u.snapshot(); st.Restarting || st.Error == "" {
+		t.Fatalf("status after a failed restart: %+v", st)
+	}
 }
 
 func TestUpdateNotOfferedWhenCurrent(t *testing.T) {
