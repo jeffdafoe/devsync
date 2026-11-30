@@ -7,7 +7,7 @@ toolchain go1.27.4
 require (
 	github.com/davidmz/go-pageant v1.0.2
 	github.com/jchv/go-webview2 v0.0.0-20260205173254-56598839c808
-	github.com/pkg/sftp v1.13.12
+	github.com/pkg/sftp v1.13.13
 	golang.org/x/crypto v0.58.0
 	golang.org/x/sys v0.50.0
 )
