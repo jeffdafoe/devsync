@@ -7,9 +7,10 @@
 #   - Dependabot PRs that wait for a person (majors are not auto-merged)
 #   - Go dependencies with a newer major module path, which Dependabot never
 #     offers because a new major is a new import path (sftp -> sftp/v2)
-#   - changes on main that no release carries yet. Users get devsync from
-#     releases/latest (the download and the in-app update), so a change
-#     reaches nobody until someone pushes a v* tag.
+#   - changes on main that no release carries yet. auto-release.yml releases
+#     each commit that changes the exe, so a finding here means that it
+#     failed or was skipped. Users get devsync from releases/latest (the
+#     download and the in-app update).
 #
 # Usage: stale-pins.sh [report|issue]
 #   report  print the report (and write it to the step summary in CI). Default.
@@ -37,6 +38,10 @@ case "$MODE" in
 esac
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# EXE_PATHSPEC, direct_requires and go_mod_build_view: what the exe is built
+# from, shared with auto-release.sh.
+# shellcheck source=exe-inputs.sh
+. "$ROOT/.github/scripts/exe-inputs.sh"
 REPO="${GITHUB_REPOSITORY:-jeffdafoe/devsync}"
 LABEL="stale-pins"
 ISSUE_TITLE="Stale version pins"
@@ -104,16 +109,6 @@ check_dependabot_prs() {
     done <<< "$prs"
 }
 
-# Direct requirements of a go.mod (read from stdin) as "path version" lines.
-direct_requires() {
-    awk '
-        /^require \(/ { block = 1; next }
-        block && /^\)/ { block = 0; next }
-        block && NF >= 2 && !/\/\/ indirect/ { print $1, $2 }
-        /^require [^(]/ && !/\/\/ indirect/ { print $2, $3 }
-    '
-}
-
 # Module path of the next major version, or nothing when there is none to look
 # for. A v0 module goes to v1 at the same path, and Dependabot offers that one.
 next_major_path() {
@@ -166,18 +161,6 @@ check_go_majors() {
     rm -f "$body"
 }
 
-# What of go.mod goes into the exe: the go and toolchain lines and the direct
-# requirements. The indirect ones all come from the govulncheck tool line,
-# which Dependabot bumps weekly and which is not in the exe.
-go_mod_build_view() {
-    local rev="$1" text
-    if ! text="$(git -C "$ROOT" show "$rev:go.mod")"; then
-        return 1
-    fi
-    printf '%s\n' "$text" | sed -n -E '/^(go|toolchain) /p'
-    printf '%s\n' "$text" | direct_requires | sort
-}
-
 # Flags commits after the latest release that change what the exe is built
 # from. Before the first release there is nothing to compare, so it is silent.
 check_unreleased() {
@@ -197,9 +180,7 @@ check_unreleased() {
         error "Release: tag \`$tag\` of the latest release is not in this checkout."
         return
     fi
-    # The page, the code (not the tests) and the icon resource.
-    if ! commits="$(git -C "$ROOT" log --format='`%h` %s' "$tag..HEAD" -- \
-        '*.go' ':(exclude)*_test.go' ui.html rsrc_windows_amd64.syso)"; then
+    if ! commits="$(git -C "$ROOT" log --format='`%h` %s' "$tag..HEAD" -- "${EXE_PATHSPEC[@]}")"; then
         error "Release: could not list the commits since \`$tag\`."
         return
     fi
@@ -216,9 +197,9 @@ check_unreleased() {
         if [ "$count" -gt 10 ]; then
             list+="; and $((count - 10)) more"
         fi
-        finding "**Unreleased changes**: $count commit(s) since \`$tag\`, the latest release, change what devsync.exe is built from: $list. Push a new \`v*\` tag to ship them."
+        finding "**Unreleased changes**: $count commit(s) since \`$tag\`, the latest release, change what devsync.exe is built from: $list. \`auto-release.yml\` did not release them: look at its last runs, or push a \`v*\` tag."
     elif [ "$old_view" != "$new_view" ]; then
-        finding "**Unreleased changes**: the Go toolchain or a direct dependency in \`go.mod\` changed since \`$tag\`, the latest release. Push a new \`v*\` tag to ship it."
+        finding "**Unreleased changes**: the Go toolchain or a direct dependency in \`go.mod\` changed since \`$tag\`, the latest release. \`auto-release.yml\` did not release it: look at its last runs, or push a \`v*\` tag."
     fi
 }
 

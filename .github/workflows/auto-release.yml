@@ -1,0 +1,76 @@
+name: Auto Release
+
+# After CI passes for a push to main, this releases that commit by itself when
+# it changes what devsync.exe is built from. The rule and the version number
+# come from .github/scripts/auto-release.sh. The release itself is made by
+# release.yml, the same workflow that a hand-pushed v* tag starts.
+#
+# Why release.yml is called and not started by the tag: a tag that a workflow
+# pushes with GITHUB_TOKEN starts no other workflow.
+
+on:
+    workflow_run:
+        workflows: ["CI"]
+        types: [completed]
+        branches: ["main"]
+
+permissions:
+    contents: read
+
+# One at a time, in order, so two merges in a row cannot pick the same version.
+concurrency:
+    group: auto-release
+    cancel-in-progress: false
+
+jobs:
+    decide:
+        name: Decide
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        # Only a green CI run for a push to main of this repository. A pull
+        # request run never gets here with these conditions, so no code from a
+        # fork is checked out with write permission.
+        if: >-
+            github.event.workflow_run.conclusion == 'success' &&
+            github.event.workflow_run.event == 'push' &&
+            github.event.workflow_run.head_branch == 'main' &&
+            github.event.workflow_run.head_repository.full_name == github.repository
+        permissions:
+            # Creates the tag.
+            contents: write
+        outputs:
+            tag: ${{ steps.decide.outputs.tag }}
+        env:
+            GH_TOKEN: ${{ github.token }}
+            SHA: ${{ github.event.workflow_run.head_sha }}
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+              with:
+                  # The default branch, for the current scripts. The commit to
+                  # release is only compared, never run.
+                  fetch-depth: 0
+                  persist-credentials: false
+
+            - name: Decide
+              id: decide
+              run: bash .github/scripts/auto-release.sh "$SHA"
+
+            - name: Create the tag
+              if: steps.decide.outputs.tag != ''
+              env:
+                  TAG: ${{ steps.decide.outputs.tag }}
+              run: |
+                  gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$SHA" --jq .ref
+
+    release:
+        name: Release
+        needs: decide
+        if: needs.decide.outputs.tag != ''
+        permissions:
+            contents: write
+            id-token: write
+            attestations: write
+        uses: ./.github/workflows/release.yml
+        with:
+            tag: ${{ needs.decide.outputs.tag }}

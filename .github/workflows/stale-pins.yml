@@ -21,6 +21,7 @@ on:
         paths:
             - ".github/workflows/stale-pins.yml"
             - ".github/scripts/stale-pins.sh"
+            - ".github/scripts/exe-inputs.sh"
 
 # issues: write keeps the stale-pins issue and its label. pull-requests: read
 # lists the waiting Dependabot PRs. Nothing in this workflow writes code.
