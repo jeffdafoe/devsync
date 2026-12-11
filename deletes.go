@@ -14,7 +14,7 @@ import (
 // Deletes reach the server two ways:
 //   - watch: a file or folder disappears from main while devsync runs. After
 //     the change delay, the server copy is deleted, or held for review when
-//     the batch is larger than DeleteConfirmOver.
+//     the batch has more than DeleteConfirmOver files (at 0, always).
 //   - full sync: server files that main does not have are always held for
 //     review, never deleted without a click.
 // Every path passes deletable() again right before the delete, so a file
@@ -202,7 +202,10 @@ func (a *App) deleteOrReview(s *session, files, dirs, keep []string, source stri
 	}
 
 	a.mu.Lock()
-	hold := source != "watch" || len(files) > a.cfg.DeleteConfirmOver
+	// The limit counts files. 0 means always ask, so a batch of only
+	// (empty) folders is held too; above 0, such a batch goes ahead.
+	hold := source != "watch" || len(files) > a.cfg.DeleteConfirmOver ||
+		(a.cfg.DeleteConfirmOver == 0 && len(dirs) > 0)
 	if hold {
 		if len(a.review) == 0 && len(a.reviewDirs) == 0 {
 			a.reviewSource = source
@@ -215,7 +218,11 @@ func (a *App) deleteOrReview(s *session, files, dirs, keep []string, source stri
 		for _, d := range dirs {
 			a.reviewDirs[d] = true
 		}
-		a.addLogLocked("warn", "%d files to delete on the server are waiting for review", len(a.review))
+		if len(a.review) > 0 {
+			a.addLogLocked("warn", "%d files to delete on the server are waiting for review", len(a.review))
+		} else {
+			a.addLogLocked("warn", "%s to remove on the server waiting for review", countOf(len(a.reviewDirs), "empty folder"))
+		}
 	}
 	a.mu.Unlock()
 	if hold {

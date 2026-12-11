@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -37,7 +38,12 @@ type deletePlan struct {
 
 // remoteProtected says why full may not be deleted, or "" when it may.
 func (a *App) remoteProtected(full string) string {
-	root := a.cfg.RemoteDir
+	return a.protectedUnder(full, a.cfg.RemoteDir)
+}
+
+// protectedUnder is remoteProtected with the remote folder given as root, so
+// the same rules can run on paths with server symlinks resolved.
+func (a *App) protectedUnder(full, root string) string {
 	if full == "/" || full == root || strings.HasPrefix(root, full+"/") {
 		return "is the remote folder or holds it"
 	}
@@ -56,6 +62,144 @@ func (a *App) remoteProtected(full string) string {
 		}
 		if strings.HasPrefix(p, lower+"/") {
 			return "holds the Never delete path " + p + "/"
+		}
+	}
+	return ""
+}
+
+// realGuard holds the server paths of one delete plan with symlinks
+// resolved. The file panel follows server symlinks, so a folder opened
+// through one has a typed path outside a Never delete path while its contents
+// are inside it, and a Never delete path that is itself a symlink can be
+// reached by another name. The check therefore also runs on resolved paths.
+// Local deletes need no such step: they never follow links.
+type realGuard struct {
+	dir     string // the folder shown in the panel
+	root    string // the remote folder
+	protect []realProtect
+}
+
+type realProtect struct {
+	name string // as written in Never delete
+	real string // where it is on the server
+}
+
+// resolveForDelete resolves the paths for one plan. It runs for every plan,
+// not once per connection: the remote folder can be a deployment symlink that
+// is pointed at a new release between deletes.
+func (a *App) resolveForDelete(s *session, dir string) (realGuard, error) {
+	var g realGuard
+	var err error
+	if g.root, err = realPath(s, a.cfg.RemoteDir); err != nil {
+		return g, err
+	}
+	g.dir = g.root
+	if dir != a.cfg.RemoteDir {
+		if g.dir, err = realPath(s, dir); err != nil {
+			return g, err
+		}
+	}
+	for _, p := range a.cfg.DeleteProtect {
+		p = strings.Trim(strings.ReplaceAll(p, `\`, "/"), "/")
+		if p == "" {
+			continue
+		}
+		reals, err := protectedTargets(s, g.root, path.Clean(p))
+		if err != nil {
+			return g, err
+		}
+		for _, real := range reals {
+			g.protect = append(g.protect, realProtect{name: p, real: real})
+		}
+	}
+	return g, nil
+}
+
+// protectedTargets returns where the server entries that the Never delete
+// path p names are on the server. Never delete ignores case, so each part of p
+// is matched against the folder's entries without case, and every match
+// counts: a case-sensitive server can hold both "Storage" and "storage". A
+// path that is not on the server is skipped: it cannot be reached by another
+// name, and the check on the typed path still covers it.
+func protectedTargets(s *session, root, p string) ([]string, error) {
+	// Lowercased like the typed-path rules (not strings.EqualFold, which
+	// differs for some Unicode names), so both checks match the same names.
+	parts := strings.Split(strings.ToLower(p), "/")
+	found := []string{root}
+	for i, part := range parts {
+		last := i == len(parts)-1
+		var next []string
+		for _, dir := range found {
+			entries, err := s.sftp.ReadDir(dir)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("cannot list %s on the server: %w", dir, err)
+			}
+			for _, e := range entries {
+				if strings.ToLower(e.Name()) != part {
+					continue
+				}
+				full := path.Join(dir, e.Name())
+				// Only folders, or symlinks to folders, lead on to the next part.
+				if !last && !e.IsDir() {
+					if e.Mode()&os.ModeSymlink == 0 {
+						continue
+					}
+					fi, err := s.sftp.Stat(full)
+					if errors.Is(err, os.ErrNotExist) {
+						continue
+					}
+					if err != nil {
+						return nil, fmt.Errorf("cannot check %s on the server: %w", full, err)
+					}
+					if !fi.IsDir() {
+						continue
+					}
+				}
+				next = append(next, full)
+			}
+		}
+		found = next
+	}
+	var reals []string
+	for _, f := range found {
+		real, err := realPath(s, f)
+		// A symlink that points at nothing protects nothing more.
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		reals = append(reals, real)
+	}
+	return reals, nil
+}
+
+func realPath(s *session, p string) (string, error) {
+	real, err := s.sftp.RealPath(p)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve %s on the server: %w", p, err)
+	}
+	return path.Clean(real), nil
+}
+
+// realProtected says why real, a resolved path, may not be deleted, or "" when it
+// may. Like the Never delete rules on typed paths, case is ignored.
+func (a *App) realProtected(g realGuard, real string) string {
+	if why := a.protectedUnder(real, g.root); why != "" {
+		return why
+	}
+	lower := strings.ToLower(real)
+	for _, p := range g.protect {
+		lp := strings.ToLower(p.real)
+		if lower == lp || lp == "/" || strings.HasPrefix(lower, lp+"/") {
+			return "is under the Never delete path " + p.name + "/ (on the server " + p.real + ")"
+		}
+		if strings.HasPrefix(lp, lower+"/") {
+			return "holds the Never delete path " + p.name + "/ (on the server " + p.real + ")"
 		}
 	}
 	return ""
@@ -111,11 +255,25 @@ func (a *App) walkRemoteDelete(p *deletePlan, reqDir string) error {
 		return err
 	}
 	p.Dir = dir
+	g, err := a.resolveForDelete(s, dir)
+	if err != nil {
+		// Without the resolved paths the Never delete check cannot be
+		// trusted, so the delete is refused.
+		a.addLog("warn", "Manual delete refused in %s: %v", dir, err)
+		return fmt.Errorf("not deleted: %v; use PuTTY for it", err)
+	}
 	for _, name := range p.Names {
 		full := path.Join(dir, name)
 		if why := a.remoteProtected(full); why != "" {
 			a.addLog("warn", "Manual delete refused: %s %s", full, why)
 			return fmt.Errorf("not deleted: %s %s; use PuTTY for it", full, why)
+		}
+		// The selected name itself is not resolved: a selected symlink is
+		// removed itself, not what it points at.
+		real := path.Join(g.dir, name)
+		if why := a.realProtected(g, real); why != "" {
+			a.addLog("warn", "Manual delete refused: %s (on the server %s) %s", full, real, why)
+			return fmt.Errorf("not deleted: %s (on the server %s) %s; use PuTTY for it", full, real, why)
 		}
 		p.paths = append(p.paths, full)
 		fi, err := s.sftp.Lstat(full)
