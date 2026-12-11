@@ -306,8 +306,12 @@ func TestDownloadRefusesUnsafeNames(t *testing.T) {
 		if !allowed[q] {
 			t.Errorf("written outside the picked names: %s", q)
 		}
+		delete(allowed, q)
 		return nil
 	})
+	for q := range allowed {
+		t.Errorf("missing: %s", q)
+	}
 
 	// The server resolves the refused folder's name to /evildir. It is never
 	// read, so nothing under it is even listed.
@@ -342,7 +346,7 @@ func TestDownloadTarget(t *testing.T) {
 	if got, ok := downloadTarget("/srv", `C:\d`, "/srv/x"); !ok || got != `C:\d\x` {
 		t.Errorf("plain: %q %v", got, ok)
 	}
-	for _, bad := range []string{"/srv", "/srv/", "/srv2/x", "/other/x", `/srv/a\b`, "/srv/C:x", "/srv/nul", "/srv/a//b"} {
+	for _, bad := range []string{"/srv", "/srv/", "/srv/.", "/srv2/x", "/other/x", `/srv/a\b`, "/srv/C:x", "/srv/nul", "/srv/a//b"} {
 		if got, ok := downloadTarget("/srv", `C:\d`, bad); ok {
 			t.Errorf("accepted %q as %q", bad, got)
 		}
