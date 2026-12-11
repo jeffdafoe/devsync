@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Signs a draft devsync release and publishes it.
 #
-# Usage: RELEASE_SIGNING_KEY=<private key file> scripts/sign-release.sh vX.Y.Z
+# Usage: RELEASE_SIGNING_KEY=<private key file> scripts/sign-release.sh vX.Y.Z COMMIT
+#
+# COMMIT is the full SHA of the commit on main that the maintainer approved
+# for this release, taken from somewhere other than the draft or the tag,
+# for example the merge commit of the approved pull request:
+#   gh pr view <number> -R jeffdafoe/devsync --json mergeCommit --jq .mergeCommit.oid
 #
 # release.yml leaves each release as a draft with devsync.exe and
 # checksums.txt (a "# devsync release vX.Y.Z" line and the exe's SHA-256).
@@ -10,24 +15,30 @@
 #      later step works on that release even if another draft appears;
 #   2. downloads checksums.txt and devsync.exe, and checks that checksums.txt
 #      is exactly the header for this tag and one devsync.exe entry;
-#   3. builds the tagged commit here, with the same command as release.yml,
-#      and goes on only when this exe, the draft's exe and the entry in
-#      checksums.txt are the same. So the signature is for what the source
-#      of the tag builds to, not for whatever the release workflow uploaded;
+#   3. checks that the tag points to COMMIT and that COMMIT is on main's
+#      first-parent history, builds COMMIT here with the same command as
+#      release.yml, and goes on only when this exe, the draft's exe and the
+#      entry in checksums.txt are the same. So the signature is for what the
+#      approved commit builds to, not for whatever the release workflow
+#      uploaded;
 #   4. signs the exact bytes of checksums.txt with the Ed25519 private key
 #      in the file RELEASE_SIGNING_KEY names (pure Ed25519, 64 raw bytes),
 #      and verifies the signature with release-ed25519.pub, the public key
 #      that the updater has built in;
 #   5. uploads checksums.txt.sig to the draft;
 #   6. reads the draft again right before publishing: still a draft, the
-#      same tag, exactly the three files, each the one checked above;
+#      same tag, exactly the three files, each the one checked above, and
+#      the tag on GitHub still points to COMMIT;
 #   7. publishes the draft, as latest or, for a tag with a suffix such as
 #      v1.2.0-rc1, as a pre-release (never latest), and checks the published
 #      files once more.
 # Any error before step 7 stops the script, and the release stays a draft.
 # Someone with write access could still change the draft between steps 6
-# and 7. Such a release would be published, but devsync does not install it:
-# the updater checks the signature and the tag itself.
+# and 7, and the release would be published as it is then. devsync does not
+# install it if the exe, checksums.txt or the signature changed: the updater
+# checks the signature, the tag and the exe's hash itself. Other changes
+# (the notes, an extra file) it does not see. The check after step 7 reports
+# any difference in the files, but cannot undo the publish.
 #
 # Immutable releases are on: a published release takes no new file, so the
 # signature has to go on while the release is a draft.
@@ -48,11 +59,13 @@ die() {
     exit 1
 }
 
-[ $# -eq 1 ] || die "usage: RELEASE_SIGNING_KEY=<private key file> $0 vX.Y.Z"
+[ $# -eq 2 ] || die "usage: RELEASE_SIGNING_KEY=<private key file> $0 vX.Y.Z COMMIT"
 TAG="$1"
+APPROVED="$2"
 # The tag goes into jq filters below, so only this format is accepted.
 [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] ||
     die "$TAG is not a release tag (vX.Y.Z or vX.Y.Z-suffix)"
+[[ "$APPROVED" =~ ^[0-9a-f]{40}$ ]] || die "COMMIT must be a full 40-character commit SHA"
 
 KEY="${RELEASE_SIGNING_KEY:-}"
 [ -n "$KEY" ] || die "RELEASE_SIGNING_KEY is not set: set it to the path of the private key file"
@@ -103,11 +116,27 @@ sha256() {
     echo "${line:0:64}"
 }
 
-# compare_with_release DIR checks that release ID is still a draft for TAG
-# with exactly the three files, downloads them into DIR and compares each
-# with the copy checked in $WORK.
+# tag_commit prints the commit that refs/tags/TAG points to on GitHub. An
+# annotated tag has a "^{}" line with the commit; a lightweight tag points
+# to the commit itself.
+tag_commit() {
+    local refs peeled
+    refs="$(git ls-remote "https://github.com/$REPO.git" "refs/tags/$TAG" "refs/tags/$TAG^{}")" ||
+        die "cannot read tag $TAG on GitHub"
+    peeled="$(printf '%s\n' "$refs" | sed -n "s#^\([0-9a-f]*\)\trefs/tags/$TAG^{}\$#\1#p")"
+    if [ -z "$peeled" ]; then
+        peeled="$(printf '%s\n' "$refs" | sed -n "s#^\([0-9a-f]*\)\trefs/tags/$TAG\$#\1#p")"
+    fi
+    echo "$peeled"
+}
+
+# compare_with_release WANT_DRAFT DIR checks that release ID is still for TAG
+# with exactly the three files and that the tag still points to APPROVED,
+# downloads the files into DIR and compares each with the copy checked in
+# $WORK.
 compare_with_release() {
     local want_draft="$1" dir="$2" state f
+    [ "$(tag_commit)" = "$APPROVED" ] || die "tag $TAG on GitHub no longer points to $APPROVED"
     state="$(gh api "repos/$REPO/releases/$ID" \
         --jq '"\(.draft) \(.tag_name) \([.assets[].name] | sort | join(","))"')" ||
         die "cannot read release $ID"
@@ -156,14 +185,28 @@ cmp -s "$WORK/checksums.txt" "$WORK/checksums.expected" ||
 [ "$(sha256 "$WORK/devsync.exe")" = "$listed" ] ||
     die "the draft's devsync.exe is not the one checksums.txt lists"
 
-# 3. Build the tag here. Keep this the same as the Build step of release.yml.
-# The environment is set so that nothing from the signer's own Go settings
+# 3. The source. refs/tags/TAG is named in full, so a branch with the same
+# name cannot stand in for the tag. grep without -q reads all of its input:
+# with -q, git could fail on a closed pipe and pipefail would turn a match
+# into a failure.
+echo "Checking that $TAG is the approved commit $APPROVED on main"
+git clone --quiet --no-checkout -c core.autocrlf=false "https://github.com/$REPO.git" "$WORK/src" ||
+    die "cannot clone $REPO"
+git -C "$WORK/src" fetch --quiet origin "+refs/tags/$TAG:refs/tags/$TAG" ||
+    die "cannot fetch tag $TAG"
+tagged="$(git -C "$WORK/src" rev-parse --verify "refs/tags/$TAG^{commit}")" ||
+    die "tag $TAG does not point to a commit"
+[ "$tagged" = "$APPROVED" ] || die "tag $TAG points to $tagged, not to the approved commit $APPROVED"
+git -C "$WORK/src" rev-list --first-parent refs/remotes/origin/main | grep -x -F "$APPROVED" > /dev/null ||
+    die "$APPROVED is not on main's first-parent history"
+git -C "$WORK/src" -c advice.detachedHead=false checkout --quiet --detach "$APPROVED" ||
+    die "cannot check out $APPROVED"
+
+# Build it here. Keep this the same as the Build step of release.yml. The
+# environment is set so that nothing from the signer's own Go settings
 # changes the exe. core.autocrlf=false keeps the checkout LF, as release.yml
 # does: CRLF would change the embedded ui.html and the build ID.
-echo "Building $TAG here to compare"
-git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$TAG" \
-    -c core.autocrlf=false "https://github.com/$REPO.git" "$WORK/src" ||
-    die "cannot clone $TAG"
+echo "Building $APPROVED ($TAG) here to compare"
 toolchain="$(sed -n -E 's/^toolchain (go[0-9]+\.[0-9]+(\.[0-9]+)?)$/\1/p' "$WORK/src/go.mod")"
 if [ -z "$toolchain" ]; then
     toolchain="$(sed -n -E 's/^go ([0-9]+\.[0-9]+(\.[0-9]+)?)$/go\1/p' "$WORK/src/go.mod")"
@@ -204,12 +247,19 @@ gh api -X POST "${upload_url%%\{*}?name=checksums.txt.sig" \
 compare_with_release true "$WORK/before"
 echo "The draft has the three checked files."
 
+# A failed call does not show that GitHub did not apply it.
+publish_failed() {
+    echo "sign-release: the publish call for release $ID failed." >&2
+    echo "sign-release: GitHub may still have published it. Look at the release before you run this again." >&2
+    exit 1
+}
+
 # 7. Publish. -F sends true and false as JSON booleans.
 case "$TAG" in
     *-*) gh api -X PATCH "repos/$REPO/releases/$ID" -F draft=false -F prerelease=true \
-        -f make_latest=false > /dev/null || die "cannot publish release $ID" ;;
+        -f make_latest=false > /dev/null || publish_failed ;;
     *) gh api -X PATCH "repos/$REPO/releases/$ID" -F draft=false -F prerelease=false \
-        -f make_latest=true > /dev/null || die "cannot publish release $ID" ;;
+        -f make_latest=true > /dev/null || publish_failed ;;
 esac
 
 # The release is public from here on, and immutable. A difference now cannot

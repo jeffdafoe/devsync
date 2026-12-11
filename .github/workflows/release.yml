@@ -168,5 +168,7 @@ jobs:
                   {
                       echo "Draft release $TAG is ready. It is not public until it is signed:"
                       echo
-                      echo '    RELEASE_SIGNING_KEY=<key file> scripts/sign-release.sh '"$TAG"
+                      echo '    RELEASE_SIGNING_KEY=<key file> scripts/sign-release.sh '"$TAG"' <approved commit SHA>'
+                      echo
+                      echo "Take the commit SHA from the approved pull request, not from this run."
                   } >> "$GITHUB_STEP_SUMMARY"

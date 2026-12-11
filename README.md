@@ -80,21 +80,27 @@ without that click.
    writes `checksums.txt` (the `# devsync release vX.Y.Z` line and the exe's
    SHA-256), attests the exe and makes a **draft** release. A draft is not
    public, and the updater does not see it.
-3. The maintainer signs and publishes the draft:
+3. The maintainer signs and publishes the draft, giving the full SHA of the
+   commit on `main` that they approved for the release. It comes from
+   somewhere other than the draft or the tag, for example the merge commit
+   of the approved pull request
+   (`gh pr view <number> --json mergeCommit --jq .mergeCommit.oid`):
 
    ```
-   RELEASE_SIGNING_KEY=<private key file> scripts/sign-release.sh vX.Y.Z
+   RELEASE_SIGNING_KEY=<private key file> scripts/sign-release.sh vX.Y.Z <commit SHA>
    ```
 
    The script runs in Git Bash or on Linux, with `gh`, `git`, Go and OpenSSL
    3 or later. It finds the one draft for the tag and checks that
-   `checksums.txt` names the tag and lists the draft's exe. It builds the
-   tagged commit itself and goes on only when that exe is byte for byte the
-   release's exe. Then it signs `checksums.txt` with the private key,
-   verifies the signature with `release-ed25519.pub`, uploads
-   `checksums.txt.sig`, reads the draft again and publishes the release as
-   latest. A tag with a suffix (`v1.2.0-rc1`) becomes a pre-release. On any
-   error before the publish it stops, and the release stays a draft.
+   `checksums.txt` names the tag and lists the draft's exe. It checks that
+   the tag points to the approved commit and that the commit is on `main`'s
+   first-parent history. It builds that commit itself and goes on only when
+   the exe is byte for byte the release's exe. Then it signs `checksums.txt`
+   with the private key, verifies the signature with `release-ed25519.pub`,
+   uploads `checksums.txt.sig`, checks the draft and the tag again and
+   publishes the release as latest. A tag with a suffix (`v1.2.0-rc1`)
+   becomes a pre-release. On any error before the publish it stops, and the
+   release stays a draft.
 
 The build is reproducible: the same commit and Go version give the same exe
 on the maintainer's machine as in GitHub Actions. Both builds use an LF
@@ -103,9 +109,15 @@ checkout and `CGO_ENABLED=0`.
 The private key stays on the maintainer's machine. GitHub never has it. So
 the release workflow, or anyone with write access to the repository, can
 make a release, but devsync installs it only if the maintainer signed its
-`checksums.txt`, and that file names the release and the exe that its tag
-builds to. Someone who changes a draft after the script's last check, before
-the publish, gets a published release that devsync refuses.
+`checksums.txt`. That file names the release and the exe that the approved
+commit builds to.
+
+Someone with write access can still change a draft between the script's
+last check and the publish. The release is then published as it is. devsync
+refuses it if the exe, `checksums.txt` or the signature changed, but not for
+other changes, such as the notes or an extra file. The script checks the
+files once more after the publish and reports a difference, but it cannot
+undo the publish.
 
 Releases are immutable: a published release takes no new file. That is why
 the signature goes on while the release is a draft. A new run of
@@ -115,7 +127,10 @@ new signature.
 A new key pair is a new `release-ed25519.pub` in a release signed with the
 old key. Without the old key, users download the next exe by hand.
 
-devsync 1.0.5 and older do not check signatures.
+devsync 1.0.5 and older do not check signatures: they install the first
+signed release without checking its signature. To be sure of that release,
+download it and check it by hand (see [Download](#download)) instead of
+using **Update and restart** in 1.0.5 or older.
 
 ## Build
 
