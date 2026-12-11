@@ -122,7 +122,9 @@ func (a *App) resolveForDelete(s *session, dir string) (realGuard, error) {
 // path that is not on the server is skipped: it cannot be reached by another
 // name, and the check on the typed path still covers it.
 func protectedTargets(s *session, root, p string) ([]string, error) {
-	parts := strings.Split(p, "/")
+	// Lowercased like the typed-path rules (not strings.EqualFold, which
+	// differs for some Unicode names), so both checks match the same names.
+	parts := strings.Split(strings.ToLower(p), "/")
 	found := []string{root}
 	for i, part := range parts {
 		last := i == len(parts)-1
@@ -136,7 +138,7 @@ func protectedTargets(s *session, root, p string) ([]string, error) {
 				return nil, fmt.Errorf("cannot list %s on the server: %w", dir, err)
 			}
 			for _, e := range entries {
-				if !strings.EqualFold(e.Name(), part) {
+				if strings.ToLower(e.Name()) != part {
 					continue
 				}
 				full := path.Join(dir, e.Name())

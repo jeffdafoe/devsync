@@ -352,6 +352,23 @@ func TestRemoteDeleteProtectedSymlinkAlias(t *testing.T) {
 	if _, err := a.planDelete(deleteRequest{Remote: true, Dir: "/srv/main", Names: []string{"other"}}); err == nil || !strings.Contains(err.Error(), "Never delete path storage/") {
 		t.Errorf("second spelling: err %v", err)
 	}
+	// A nested rule follows a symlinked folder in the middle: "Storage" leads
+	// to /srv/main/other, where "Cache" is.
+	if err := s.sftp.MkdirAll("/srv/main/other/Cache"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.sftp.Symlink("/srv/main/other/Cache", "/srv/main/public/cache"); err != nil {
+		t.Fatal(err)
+	}
+	w, err = s.sftp.Create("/srv/main/other/Cache/page.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	a.cfg.DeleteProtect = []string{"storage/cache/"}
+	if _, err := a.planDelete(deleteRequest{Remote: true, Dir: "/srv/main/public/cache", Names: []string{"page.html"}}); err == nil || !strings.Contains(err.Error(), "Never delete path storage/cache/") {
+		t.Errorf("nested rule through a symlinked folder: err %v", err)
+	}
 	// A rule for a path that is not on the server, or for a symlink that
 	// points at nothing, does not stop other deletes.
 	if err := s.sftp.Symlink("/nowhere", "/srv/main/dangling"); err != nil {
