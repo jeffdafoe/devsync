@@ -35,10 +35,11 @@ type Config struct {
 	SkipGitSymlinks bool `json:"skipGitSymlinks"`
 	CreateSymlinks  bool `json:"createSymlinks"`
 	// SymlinkAllowedTargets lists server folders outside RemoteDir that a
-	// created symlink may point into. An entry is an absolute server path and
-	// covers itself and everything under it. It is matched against the path
-	// the link resolves to, so a relative and an absolute target for the same
-	// place both match.
+	// symlink devsync creates may point into. An entry is an absolute server
+	// path and covers itself and everything under it. It is matched against
+	// the target path resolved from the link's folder (see
+	// checkSymlinkTarget), so a relative and an absolute target for the same
+	// place both match. Symlinks already on the server are not checked.
 	SymlinkAllowedTargets []string `json:"symlinkAllowedTargets"`
 
 	// Deletes on the server. A server file is deleted only when it is under
@@ -165,6 +166,11 @@ func normalizeConfig(cfg *Config) error {
 	for _, a := range cleanList(cfg.SymlinkAllowedTargets) {
 		if !path.IsAbs(a) {
 			return fmt.Errorf("allowed symlink target must be an absolute server path: %q", a)
+		}
+		// Cleaning /srv/a/../b to /srv/b would guess: if a is a symlink on
+		// the server, the server reads it differently. Ask for the path itself.
+		if strings.Contains(a+"/", "/../") {
+			return fmt.Errorf("allowed symlink target cannot contain ..: %q", a)
 		}
 		a = path.Clean(a)
 		// "/" would allow every target and turn the check off unnoticed.

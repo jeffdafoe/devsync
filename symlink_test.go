@@ -147,19 +147,28 @@ func TestSymlinkDotDotAfterNameRefused(t *testing.T) {
 // made d a folder, but devsync keeps the server link. Then d/x -> .. reaches
 // the folder above the remote folder, though the path text says /srv.
 func TestSymlinkFromLinkedFolderRefused(t *testing.T) {
-	s := symlinkSession(t, map[string]string{"/srv/d": "/srv"})
+	s := symlinkSession(t, nil)
 	a := testApp(t, s)
+	if err := s.sftp.Symlink(".", "/srv/d"); err != nil {
+		t.Fatal(err)
+	}
 	gitLink(t, a, s, "d/x", "..")
-	wantRefused(t, a, s, "/srv/d/x")
+	wantRefused(t, a, s, "/srv/x")
+	gitLink(t, a, s, "d/e/x", "../lib")
+	wantRefused(t, a, s, "/srv/e/x")
+	// Without "..", the target stays under the linked folder, where uploads
+	// go anyway.
+	gitLink(t, a, s, "d/y", "lib")
+	wantLink(t, s, "/srv/y", "lib") // the test server stores it through d
 	// The same link in a plain folder stays in the tree.
-	gitLink(t, a, s, "e/x", "..")
-	wantLink(t, s, "/srv/e/x", "..")
+	gitLink(t, a, s, "p/x", "..")
+	wantLink(t, s, "/srv/p/x", "..")
 }
 
 // A remote folder that is a symlink, such as a "current" release link,
 // accepts targets written with either path.
 func TestSymlinkRemoteDirIsLink(t *testing.T) {
-	s := symlinkSession(t, map[string]string{"/srv": "/data/release5", "/srv/a": "/data/release5/a"})
+	s := symlinkSession(t, map[string]string{"/srv": "/data/release5"})
 	a := testApp(t, s)
 	gitLink(t, a, s, "a/up", "../lib")
 	wantLink(t, s, "/srv/a/up", "../lib")
@@ -207,7 +216,7 @@ func TestDotDotAfterName(t *testing.T) {
 func TestLoadConfigSymlinkAllowedTargets(t *testing.T) {
 	dir := t.TempDir()
 	base := `"host": "dev.example.com", "user": "me", "localDir": ` + jsonString(dir) + `, "remoteDir": "/srv/www"`
-	cfg, problem, err := loadConfig(writeConfig(t, `{`+base+`, "symlinkAllowedTargets": [" /opt/shared/ ", "", "/srv/a/../b"]}`))
+	cfg, problem, err := loadConfig(writeConfig(t, `{`+base+`, "symlinkAllowedTargets": [" /opt/shared/ ", "", "/srv//b/."]}`))
 	if err != nil || problem != nil {
 		t.Fatalf("problem %v, err %v", problem, err)
 	}
@@ -228,7 +237,7 @@ func TestLoadConfigSymlinkAllowedTargets(t *testing.T) {
 		t.Fatalf("lost on save: %q", again.SymlinkAllowedTargets)
 	}
 
-	for _, bad := range []string{`"shared"`, `"/"`, `"/opt/.."`} {
+	for _, bad := range []string{`"shared"`, `"/"`, `"/opt/.."`, `"/srv/a/../b"`, `"/../opt"`} {
 		_, problem, err := loadConfig(writeConfig(t, `{`+base+`, "symlinkAllowedTargets": [`+bad+`]}`))
 		if err != nil || problem == nil || !strings.Contains(problem.Error(), "symlink target") {
 			t.Errorf("%s: problem %v, err %v", bad, problem, err)

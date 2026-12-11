@@ -236,38 +236,50 @@ func (e symlinkRefused) Error() string { return string(e) }
 // It works out where the server will resolve the target, and accepts it when
 // that is inside remoteDir or under an allowed path.
 //
+// This is a check of the target path when devsync creates the link. Names in
+// the target that are already symlinks on the server are trusted, not
+// followed: a link devsync made passed this check, and a link someone made on
+// the server (or an older devsync made) is theirs to point anywhere, as with
+// upload, which writes through such links anyway.
+//
 // Cleaning the path text alone is not enough, because the server resolves
 // ".." after following symlinks, not before. Two in-tree links show it: with
 // y -> . at the top of remoteDir, x -> y/.. cleans to remoteDir, but the server
 // resolves it to the folder above remoteDir. So:
 //
 //   - A ".." after a name in the target is refused. Only leading ".." parts
-//     (../../lib) are accepted, so every ".." climbs a real folder.
-//   - A relative target starts from the server's real path of the link's
-//     folder (REALPATH follows symlinks), not from the path text. That folder
-//     can itself be an old symlink.
-//   - The result is compared with remoteDir and with its real path, so a
-//     remoteDir that is a symlink (for example a "current" release link)
-//     still accepts targets written either way.
-//
-// After the leading "..", the target names only folders and links that are
-// inside the tree. A link devsync made passed this check; a link someone made
-// on the server is theirs to point anywhere, as with upload.
+//     (../../lib) are accepted.
+//   - A leading ".." is refused when a folder between remoteDir and the link
+//     is a symlink on the server. git can turn an old link d -> . into a
+//     folder d, the server keeps the link, and d/x -> .. then reaches the
+//     folder above remoteDir. Lstat finds this on any server; REALPATH would
+//     depend on the server following links.
+//   - With those two rules every ".." climbs a real folder, so the result is
+//     the server's real path of remoteDir joined with the link's folder and
+//     the target. It is compared with remoteDir as configured and with that
+//     real path, so a remoteDir that is a symlink (for example a "current"
+//     release link) accepts targets written either way.
 func (s *session) checkSymlinkTarget(remote, target, remoteDir string, allowed []string) error {
 	if dotDotAfterName(target) {
 		return symlinkRefused("the target has .. after a folder name")
 	}
-	resolved := path.Clean(target)
-	if !path.IsAbs(target) {
-		dir, err := s.sftp.RealPath(path.Dir(remote))
-		if err != nil {
-			return err
-		}
-		resolved = path.Join(dir, target)
-	}
 	realRoot, err := s.sftp.RealPath(remoteDir)
 	if err != nil {
 		return err
+	}
+	resolved := path.Clean(target)
+	if !path.IsAbs(target) {
+		dir := strings.TrimPrefix(path.Dir(remote), remoteDir)
+		if resolved == ".." || strings.HasPrefix(resolved, "../") {
+			linked, err := s.linkedFolder(remoteDir, dir)
+			if err != nil {
+				return err
+			}
+			if linked != "" {
+				return symlinkRefused("the target starts with .. and the folder " + linked + " is a symlink on the server")
+			}
+		}
+		resolved = path.Join(realRoot, dir, target)
 	}
 	if underPath(resolved, remoteDir) || underPath(resolved, realRoot) {
 		return nil
@@ -278,6 +290,28 @@ func (s *session) checkSymlinkTarget(remote, target, remoteDir string, allowed [
 		}
 	}
 	return symlinkRefused("it resolves to " + resolved + ", outside the remote folder and the allowed symlink targets")
+}
+
+// linkedFolder returns the first folder of dir (relative to remoteDir, with a
+// leading slash, or empty) that is a symlink on the server, or "" when all of
+// them are plain folders. remoteDir itself is not checked: its real path is
+// used instead.
+func (s *session) linkedFolder(remoteDir, dir string) (string, error) {
+	p := remoteDir
+	for _, part := range strings.Split(strings.Trim(dir, "/"), "/") {
+		if part == "" {
+			continue
+		}
+		p = path.Join(p, part)
+		fi, err := s.sftp.Lstat(p)
+		if err != nil {
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return p, nil
+		}
+	}
+	return "", nil
 }
 
 // dotDotAfterName reports whether a ".." part follows a name part, as in
