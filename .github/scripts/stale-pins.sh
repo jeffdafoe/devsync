@@ -7,10 +7,11 @@
 #   - Dependabot PRs that wait for a person (majors are not auto-merged)
 #   - Go dependencies with a newer major module path, which Dependabot never
 #     offers because a new major is a new import path (sftp -> sftp/v2)
-#   - changes on main that no release carries yet. auto-release.yml releases
-#     each commit that changes the exe, so a finding here means that it
-#     failed or was skipped. Users get devsync from releases/latest (the
-#     download and the in-app update).
+#   - changes on main that no release carries yet. auto-release.yml makes a
+#     draft release of each commit that changes the exe, so a finding here
+#     means that it failed or was skipped, or that a draft waits to be signed
+#     and published (scripts/sign-release.sh). Users get devsync from
+#     releases/latest (the download and the in-app update).
 #
 # Usage: stale-pins.sh [report|issue]
 #   report  print the report (and write it to the step summary in CI). Default.
@@ -225,9 +226,9 @@ check_unreleased() {
         if [ "$count" -gt 10 ]; then
             list+="; and $((count - 10)) more"
         fi
-        finding "unreleased" "**Unreleased changes**: $count commit(s) since \`$tag\`, the latest release, change what devsync.exe is built from: $list. \`auto-release.yml\` did not release them: look at its last runs, or push a \`v*\` tag."
+        finding "unreleased" "**Unreleased changes**: $count commit(s) since \`$tag\`, the latest release, change what devsync.exe is built from: $list. Sign and publish a draft that carries them (\`scripts/sign-release.sh\`), or look at the last runs of \`auto-release.yml\`, or push a \`v*\` tag."
     elif [ "$old_view" != "$new_view" ]; then
-        finding "unreleased" "**Unreleased changes**: the Go toolchain or a direct dependency in \`go.mod\` changed since \`$tag\`, the latest release. \`auto-release.yml\` did not release it: look at its last runs, or push a \`v*\` tag."
+        finding "unreleased" "**Unreleased changes**: the Go toolchain or a direct dependency in \`go.mod\` changed since \`$tag\`, the latest release. Sign and publish a draft that carries it (\`scripts/sign-release.sh\`), or look at the last runs of \`auto-release.yml\`, or push a \`v*\` tag."
     fi
 }
 

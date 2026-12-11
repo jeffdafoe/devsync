@@ -13,7 +13,8 @@
 # tag at all, SHA becomes v1.0.0.
 #
 # A minor or major version is a tag that a person pushes; release.yml
-# publishes it, and the next automatic patch counts up from it.
+# makes its draft, and the next automatic patch counts up from it. A tag
+# whose draft is not signed and published yet still counts.
 #
 # Needs the full history and the tags (fetch-depth: 0).
 

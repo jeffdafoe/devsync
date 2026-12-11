@@ -1,8 +1,15 @@
 name: Release
 
-# A v* tag publishes a release with devsync.exe and checksums.txt. Both files
-# get a signed build provenance attestation, and the release becomes public
-# only after that.
+# A v* tag makes a draft release with devsync.exe and checksums.txt. Both
+# files get a signed build provenance attestation.
+#
+# This workflow does not publish. The maintainer signs checksums.txt with a
+# key that GitHub never has, uploads checksums.txt.sig and publishes the
+# release with scripts/sign-release.sh. The updater installs only a release
+# whose signature verifies with release-ed25519.pub, so a release made by
+# this workflow alone, or by anyone else with write access, updates nobody.
+# Immutable releases are on: a published release takes no new file, so the
+# signature has to go on while the release is a draft.
 #
 # Two ways in: a person pushes a v* tag, or auto-release.yml calls this
 # workflow with the tag that it just created.
@@ -42,8 +49,10 @@ jobs:
             TAG: ${{ inputs.tag || github.ref_name }}
         steps:
             # A re-run never touches a release that is already public, since
-            # someone may be downloading it. A draft left by a failed run is
-            # replaced.
+            # someone may be downloading it. A draft, from a failed run or one
+            # that waits for its signature, is replaced; the new draft needs
+            # a new signature. sign-release.sh holds on to the draft by its
+            # ID, so a draft replaced while it signs makes it stop.
             - name: Look for an earlier publish
               id: existing
               run: |
@@ -132,13 +141,11 @@ jobs:
               with:
                   subject-checksums: dist/checksums.txt
 
-            # Only after the attestation. A tag with a pre-release suffix
-            # (v1.1.0-rc1) becomes a pre-release and never latest; any other
-            # becomes latest.
-            - name: Publish the release
+            - name: Say what comes next
               if: steps.existing.outputs.published != 'true'
               run: |
-                  case "$TAG" in
-                      *-*) gh release edit "$TAG" --draft=false --prerelease ;;
-                      *) gh release edit "$TAG" --draft=false --latest ;;
-                  esac
+                  {
+                      echo "Draft release $TAG is ready. It is not public until it is signed:"
+                      echo
+                      echo '    RELEASE_SIGNING_KEY=<key file> scripts/sign-release.sh '"$TAG"
+                  } >> "$GITHUB_STEP_SUMMARY"

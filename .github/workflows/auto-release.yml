@@ -3,7 +3,8 @@ name: Auto Release
 # After CI passes for a push to main, this releases that commit by itself when
 # it changes what devsync.exe is built from. The rule and the version number
 # come from .github/scripts/auto-release.sh. The release itself is made by
-# release.yml, the same workflow that a hand-pushed v* tag starts.
+# release.yml, the same workflow that a hand-pushed v* tag starts. It stays a
+# draft until the maintainer signs and publishes it (scripts/sign-release.sh).
 #
 # Why release.yml is called and not started by the tag: a tag that a workflow
 # pushes with GITHUB_TOKEN starts no other workflow.

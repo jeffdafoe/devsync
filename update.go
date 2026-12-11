@@ -2,9 +2,13 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/x509"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -32,9 +36,17 @@ const (
 	updateExeAsset       = "devsync.exe"
 	updateChecksumsAsset = "checksums.txt"
 
-	// maxChecksumsSize and maxExeSize cap how much of each download is read.
-	// The real files are about 100 bytes and about 10 MB.
+	// updateSignatureAsset is the Ed25519 signature over the exact bytes of
+	// checksums.txt, 64 raw bytes. The release workflow does not make it: the
+	// maintainer adds it with scripts/sign-release.sh, using a private key
+	// that GitHub never has, and only then publishes the release.
+	updateSignatureAsset = "checksums.txt.sig"
+
+	// maxChecksumsSize, maxSignatureSize and maxExeSize cap how much of each
+	// download is read. The real files are about 100 bytes, 64 bytes and
+	// about 10 MB.
 	maxChecksumsSize = 1 << 20
+	maxSignatureSize = 1 << 10
 	maxExeSize       = 200 << 20
 
 	updateCheckEvery = 24 * time.Hour
@@ -44,14 +56,51 @@ const (
 // server. Production code never changes it.
 var updateAPIBase = "https://api.github.com"
 
+// releasePublicKeyPEM is the public half of the release signing key, the
+// file release-ed25519.pub in the repository. The go:embed line copies the
+// file into the exe at build time.
+//
+//go:embed release-ed25519.pub
+var releasePublicKeyPEM []byte
+
+// releaseVerifyKey checks checksums.txt.sig. It is a variable so the tests
+// can use a key that they make themselves. Production code never changes it.
+var releaseVerifyKey = parseReleaseKey(releasePublicKeyPEM)
+
+// parseReleaseKey reads a PEM "PUBLIC KEY" block that holds an Ed25519 key.
+// It returns nil for anything else; verifyChecksumsSignature then refuses
+// every release, and TestEmbeddedReleaseKey fails.
+func parseReleaseKey(data []byte) ed25519.PublicKey {
+	block, _ := pem.Decode(data)
+	if block == nil || block.Type != "PUBLIC KEY" {
+		return nil
+	}
+	key, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		return nil
+	}
+	// A type assertion with ", ok" gives nil instead of a panic when the
+	// key is of another type (RSA, ECDSA).
+	pub, ok := key.(ed25519.PublicKey)
+	if !ok {
+		return nil
+	}
+	return pub
+}
+
 // updateStatus is what the page shows. Available is the newer version, or ""
 // when there is none.
 //
 // Installing is true during the download. Restarting is true from the moment
 // the new exe is in place until this process ends, so the page keeps the
 // button off and says what is going on for the whole time.
+//
+// Blocked says why Available cannot be installed at all (the release has no
+// signature). The page shows it in place of the button. It is "" when the
+// version can be installed.
 type updateStatus struct {
 	Available  string `json:"available"`
+	Blocked    string `json:"blocked"`
 	Installing bool   `json:"installing"`
 	Restarting bool   `json:"restarting"`
 	Error      string `json:"error"`
@@ -70,6 +119,7 @@ type updater struct {
 	status       updateStatus
 	exeURL       string
 	checksumsURL string
+	signatureURL string
 }
 
 type githubRelease struct {
@@ -105,7 +155,9 @@ func (u *updater) run() {
 }
 
 // check asks GitHub for the latest release and records it when it is newer
-// than this build and has both files.
+// than this build and has the exe and checksums.txt. A release without
+// checksums.txt.sig is recorded as blocked: the page says that it exists and
+// why it is not installed.
 func (u *updater) check() error {
 	rel, err := fetchLatestRelease()
 	if err != nil {
@@ -131,14 +183,25 @@ func (u *updater) check() error {
 	if exeURL == "" || checksumsURL == "" {
 		return fmt.Errorf("release %s does not have %s and %s", rel.TagName, updateExeAsset, updateChecksumsAsset)
 	}
+	signatureURL := findAsset(rel.Assets, updateSignatureAsset)
+	blocked := ""
+	if signatureURL == "" {
+		blocked = "It has no signature (" + updateSignatureAsset + "). devsync installs only signed releases."
+	}
 	u.mu.Lock()
 	isNew := u.status.Available != latest
 	u.status.Available = latest
+	u.status.Blocked = blocked
 	u.exeURL = exeURL
 	u.checksumsURL = checksumsURL
+	u.signatureURL = signatureURL
 	u.mu.Unlock()
 	if isNew {
-		u.log("info", "Version %s is available (this is %s)", latest, Version)
+		if blocked != "" {
+			u.log("warn", "Version %s is out but is not signed, so it is not installed (this is %s)", latest, Version)
+		} else {
+			u.log("info", "Version %s is available (this is %s)", latest, Version)
+		}
 	}
 	return nil
 }
@@ -154,7 +217,7 @@ func (u *updater) snapshot() updateStatus {
 // nil. A failure leaves the running exe where it was.
 func (u *updater) install() error {
 	u.mu.Lock()
-	if u.status.Available == "" || u.status.Installing || u.status.Restarting {
+	if u.status.Available == "" || u.status.Blocked != "" || u.status.Installing || u.status.Restarting {
 		u.mu.Unlock()
 		return errors.New("no update to install")
 	}
@@ -163,10 +226,11 @@ func (u *updater) install() error {
 	version := u.status.Available
 	exeURL := u.exeURL
 	checksumsURL := u.checksumsURL
+	signatureURL := u.signatureURL
 	u.mu.Unlock()
 
 	u.log("info", "Downloading version %s", version)
-	err := downloadAndReplace(u.exe, exeURL, checksumsURL)
+	err := downloadAndReplace(u.exe, exeURL, checksumsURL, signatureURL)
 
 	u.mu.Lock()
 	u.status.Installing = false
@@ -263,15 +327,15 @@ func parseVersion(v string) (nums [3]int, pre bool, ok bool) {
 	return nums, pre, true
 }
 
-// downloadAndReplace downloads the new exe next to the running one, checks
-// its SHA-256 against the release's checksums.txt, and only then swaps the
-// two files.
-func downloadAndReplace(exe, exeURL, checksumsURL string) error {
+// downloadAndReplace checks the release's checksums.txt against its
+// signature, downloads the new exe next to the running one, checks the exe's
+// SHA-256 against checksums.txt, and only then swaps the two files.
+func downloadAndReplace(exe, exeURL, checksumsURL, signatureURL string) error {
 	client := &http.Client{Timeout: 5 * time.Minute}
 
-	// The small file first: a release with no usable entry fails before the
-	// big download.
-	want, err := fetchExpectedDigest(client, checksumsURL)
+	// The small files first: a release with a bad signature or no usable
+	// entry fails before the big download.
+	want, err := fetchExpectedDigest(client, checksumsURL, signatureURL)
 	if err != nil {
 		return err
 	}
@@ -332,28 +396,68 @@ func swapExe(exe, newPath string) error {
 	return nil
 }
 
-// fetchExpectedDigest downloads checksums.txt and returns the SHA-256 listed
-// for devsync.exe.
-func fetchExpectedDigest(client *http.Client, checksumsURL string) ([]byte, error) {
-	resp, err := client.Get(checksumsURL)
+// fetchExpectedDigest downloads checksums.txt and checksums.txt.sig, checks
+// the signature over the exact bytes of checksums.txt, and only then returns
+// the SHA-256 listed for devsync.exe.
+func fetchExpectedDigest(client *http.Client, checksumsURL, signatureURL string) ([]byte, error) {
+	if signatureURL == "" {
+		return nil, fmt.Errorf("the release has no %s", updateSignatureAsset)
+	}
+	body, err := fetchSmallFile(client, checksumsURL, updateChecksumsAsset, maxChecksumsSize)
 	if err != nil {
-		return nil, fmt.Errorf("download %s: %w", updateChecksumsAsset, err)
+		return nil, err
+	}
+	sig, err := fetchSmallFile(client, signatureURL, updateSignatureAsset, maxSignatureSize)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyChecksumsSignature(body, sig); err != nil {
+		return nil, err
+	}
+	return parseChecksums(body, updateExeAsset)
+}
+
+// fetchSmallFile downloads a release file of at most max bytes.
+func fetchSmallFile(client *http.Client, url, name string, max int64) ([]byte, error) {
+	resp, err := client.Get(url)
+	if err != nil {
+		return nil, fmt.Errorf("download %s: %w", name, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download %s returned %d", updateChecksumsAsset, resp.StatusCode)
+		return nil, fmt.Errorf("download %s returned %d", name, resp.StatusCode)
 	}
 	// Read one byte past the cap: io.LimitReader just stops at the limit, so
 	// without the extra byte an oversized file would look complete and a
 	// conflicting entry after the cut would go unseen.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumsSize+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, max+1))
 	if err != nil {
-		return nil, fmt.Errorf("download %s: %w", updateChecksumsAsset, err)
+		return nil, fmt.Errorf("download %s: %w", name, err)
 	}
-	if len(body) > maxChecksumsSize {
-		return nil, fmt.Errorf("%s is larger than %d bytes", updateChecksumsAsset, maxChecksumsSize)
+	if int64(len(body)) > max {
+		return nil, fmt.Errorf("%s is larger than %d bytes", name, max)
 	}
-	return parseChecksums(body, updateExeAsset)
+	return body, nil
+}
+
+// verifyChecksumsSignature checks sig (checksums.txt.sig) against the exact
+// bytes of checksums.txt. This is what ties a release to the maintainer: a
+// release workflow, or anyone else with write access to the repository, can
+// publish a checksums.txt, but only the holder of the private key can make a
+// signature over it that verifies.
+func verifyChecksumsSignature(checksums, sig []byte) error {
+	key := releaseVerifyKey
+	// ed25519.Verify panics on a key of the wrong length.
+	if len(key) != ed25519.PublicKeySize {
+		return errors.New("this build has no valid release key, so it cannot check a signature")
+	}
+	if len(sig) != ed25519.SignatureSize {
+		return fmt.Errorf("%s is %d bytes, not %d", updateSignatureAsset, len(sig), ed25519.SignatureSize)
+	}
+	if !ed25519.Verify(key, checksums, sig) {
+		return fmt.Errorf("%s does not verify: %s is not signed with the release key", updateSignatureAsset, updateChecksumsAsset)
+	}
+	return nil
 }
 
 // parseChecksums finds name in a checksums.txt body. Each line is
