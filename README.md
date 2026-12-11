@@ -134,10 +134,10 @@ new signature.
 A new key pair is a new `release-ed25519.pub` in a release signed with the
 old key. Without the old key, users download the next exe by hand.
 
-devsync 1.0.5 and older do not check signatures: they install the first
-signed release without checking its signature. To be sure of that release,
-download it and check it by hand (see [Download](#download)) instead of
-using **Update and restart** in 1.0.5 or older.
+Releases from before signing do not check signatures: they install the
+first signed release without checking its signature. To be sure of that
+release, download it and check it by hand (see [Download](#download))
+instead of using **Update and restart** in an older version.
 
 ## Build
 
