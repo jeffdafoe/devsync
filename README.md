@@ -58,8 +58,12 @@ without that click.
 
 - devsync checks `checksums.txt.sig`, an Ed25519 signature over the exact
   bytes of `checksums.txt`, with the public key built into the exe
-  (`release-ed25519.pub`). A release without a valid signature is never
-  installed: the banner shows the version and says why, with no button.
+  (`release-ed25519.pub`). The first line of `checksums.txt` names the
+  release (`# devsync release v1.2.3`), and devsync refuses a
+  `checksums.txt` that names another one.
+- A release without `checksums.txt.sig` shows in the banner with the reason
+  and no button. A signature or release name that does not check out stops
+  the update after the click, with the reason, before the exe downloads.
 - devsync then downloads the new exe and compares its SHA-256 with
   `checksums.txt` before it replaces anything.
 - The old exe stays as `devsync.old.exe` until the next start.
@@ -72,26 +76,36 @@ without that click.
    `auto-release.yml` creates the `v*` tag. For a minor or major version, a
    person pushes the tag.
 2. `release.yml` checks that the tagged commit is on `main`'s first-parent
-   history, runs vet, govulncheck and the tests, builds `devsync.exe` and
-   `checksums.txt`, attests them and makes a **draft** release. A draft is
-   not public, and the updater does not see it.
+   history, runs vet, govulncheck and the tests, builds `devsync.exe`,
+   writes `checksums.txt` (the `# devsync release vX.Y.Z` line and the exe's
+   SHA-256), attests the exe and makes a **draft** release. A draft is not
+   public, and the updater does not see it.
 3. The maintainer signs and publishes the draft:
 
    ```
    RELEASE_SIGNING_KEY=<private key file> scripts/sign-release.sh vX.Y.Z
    ```
 
-   The script (Git Bash or Linux, with `gh` and OpenSSL 3 or later) finds the
-   one draft for the tag, checks the exe against `checksums.txt`, signs
-   `checksums.txt` with the private key, verifies the signature with
-   `release-ed25519.pub`, uploads `checksums.txt.sig`, checks what GitHub now
-   serves, and publishes the release as latest. A tag with a suffix
-   (`v1.2.0-rc1`) becomes a pre-release. On any error it stops, and the
-   release stays a draft.
+   The script runs in Git Bash or on Linux, with `gh`, `git`, Go and OpenSSL
+   3 or later. It finds the one draft for the tag and checks that
+   `checksums.txt` names the tag and lists the draft's exe. It builds the
+   tagged commit itself and goes on only when that exe is byte for byte the
+   release's exe. Then it signs `checksums.txt` with the private key,
+   verifies the signature with `release-ed25519.pub`, uploads
+   `checksums.txt.sig`, reads the draft again and publishes the release as
+   latest. A tag with a suffix (`v1.2.0-rc1`) becomes a pre-release. On any
+   error before the publish it stops, and the release stays a draft.
 
-The private key stays on the maintainer's machine. GitHub never has it, so
+The build is reproducible: the same commit and Go version give the same exe
+on the maintainer's machine as in GitHub Actions. Both builds use an LF
+checkout and `CGO_ENABLED=0`.
+
+The private key stays on the maintainer's machine. GitHub never has it. So
 the release workflow, or anyone with write access to the repository, can
-make a release but cannot make one that devsync installs.
+make a release, but devsync installs it only if the maintainer signed its
+`checksums.txt`, and that file names the release and the exe that its tag
+builds to. Someone who changes a draft after the script's last check, before
+the publish, gets a published release that devsync refuses.
 
 Releases are immutable: a published release takes no new file. That is why
 the signature goes on while the release is a draft. A new run of
@@ -219,12 +233,12 @@ These checks watch the code and its dependencies:
   checks the Go toolchain version, Go modules whose next major version exists,
   Dependabot pull requests that wait for a person, and changes on `main` that
   no release carries yet.
-- **Release attestation:** each file listed in a release's `checksums.txt`
-  (the exe) has a signed build provenance attestation (see
-  [Download](#download)).
-- **Release signature:** the maintainer signs each release's `checksums.txt`
-  with an Ed25519 key that GitHub never has (see [Releases](#releases)).
+- **Release attestation:** each release's exe has a signed build provenance
+  attestation (see [Download](#download)).
+- **Release signature:** the maintainer builds each release again, checks
+  that the exe is the same, and signs its `checksums.txt` with an Ed25519 key
+  that GitHub never has (see [Releases](#releases)).
 - **Self-update:** devsync installs a release only when `checksums.txt.sig`
-  verifies with the public key built into the exe and the downloaded exe
-  matches `checksums.txt`. It replaces nothing otherwise (see
-  [Updates](#updates)).
+  verifies with the public key built into the exe, `checksums.txt` names
+  that release, and the downloaded exe matches `checksums.txt`. It replaces
+  nothing otherwise (see [Updates](#updates)).
