@@ -600,10 +600,9 @@ func (a *App) processOne(s *session, j job) error {
 	// file it points to, which can be outside LocalDir. Full sync skips links
 	// too (its walk uses lstat), so the watcher does the same.
 	//
-	// Limit: Lstat checks only the last part of the path. A parent folder
-	// that is replaced by a link or junction after the event is queued is
-	// still followed, and the file is read by path after this check. Both
-	// need someone who can already write in LocalDir.
+	// Limit: this skips a link at the queued path at the time of the check.
+	// Lstat still follows a link or junction in a parent folder, and the
+	// path can change between this check and the later read or walk.
 	fi, err := os.Lstat(a.localPath(j.rel))
 	if err != nil {
 		// Gone before upload, for example an IDE temp file.

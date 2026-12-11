@@ -97,7 +97,8 @@ func TestProcessOneSkipsLinks(t *testing.T) {
 // A path git stores as a symlink can be checked out as a real link
 // (core.symlinks=true). syncSymlink reads the local file to get the target,
 // and on a real link that read returns the content of the file it points
-// to. The link check must come first so that read never happens.
+// to. A real git-tracked link must not be read through, uploaded, or have
+// its target's content logged.
 func TestProcessOneSkipsRealGitSymlink(t *testing.T) {
 	s := memSession(t)
 	a := testApp(t, s)
