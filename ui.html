@@ -324,6 +324,9 @@
             <span></span><label class="check"><input id="skipGitSymlinks" type="checkbox"> Do not upload git symlinks</label>
             <span></span><span class="hint">On Windows a git symlink is a text file that holds the target. Uploading it writes that text into the file the server symlink points at.</span>
             <span></span><label class="check"><input id="createSymlinks" type="checkbox"> Create missing git symlinks on the server</label>
+            <label for="symlinkAllowedTargets">Allowed symlink targets</label>
+            <textarea id="symlinkAllowedTargets"></textarea>
+            <span></span><span class="hint">A created symlink must point inside the remote folder. To allow a server folder outside it, add its full path, one per line, for example /srv/shared. It covers the folder and everything under it.</span>
         </div>
     </div>
 
@@ -481,7 +484,7 @@
     const numberFields = ["port", "keepaliveSeconds", "keepaliveTimeoutSeconds", "changeDelayMs",
         "parallelUploads", "parallelChecks", "deleteConfirmOver"];
     const textFields = ["host", "user", "localDir", "remoteDir", "knownHosts"];
-    const listFields = ["exclude", "textMask", "deleteProtect"];
+    const listFields = ["exclude", "textMask", "deleteProtect", "symlinkAllowedTargets"];
     const boolFields = ["syncOnStart", "preserveTime", "skipGitSymlinks", "createSymlinks",
         "deleteEnabled", "deleteRootFiles", "protectGitignored", "checkUpdates"];
 

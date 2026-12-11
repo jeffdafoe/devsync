@@ -98,6 +98,9 @@ opens Settings at start and shows the problem.
   that holds the target. devsync does not upload these files, because the
   upload would overwrite the target on the server. It creates a symlink on the
   server only when the server does not have it. Each behavior has a setting.
+  A new symlink must point inside the remote folder. To allow a server folder
+  outside it, add its full path under "Allowed symlink targets"; a refused
+  symlink shows a warning with the path it would point at.
 - **Lost connection:** a keepalive detects a dead server within 15 s. Changes
   made while the server is down upload after the reconnect. One outage shows
   one warning dialog.

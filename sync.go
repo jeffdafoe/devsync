@@ -646,7 +646,14 @@ func (a *App) syncSymlink(s *session, rel string) error {
 	if target == "" {
 		return nil
 	}
-	created, err := s.ensureSymlink(a.remotePath(rel), target)
+	created, err := s.ensureSymlink(a.remotePath(rel), target, a.cfg.RemoteDir, a.cfg.SymlinkAllowedTargets)
+	// A refused target is a warning, not an error: the rest of the sync goes
+	// on, and the next full sync reports it again while git still has it.
+	var refused symlinkRefused
+	if errors.As(err, &refused) {
+		a.addLog("warn", "%s -> %s: symlink not created: %v", rel, target, refused)
+		return nil
+	}
 	if err != nil {
 		return err
 	}

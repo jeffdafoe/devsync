@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -196,8 +197,14 @@ type fileProblem string
 func (e fileProblem) Error() string { return string(e) }
 
 // ensureSymlink creates remote as a symlink to target when nothing is there.
-// An existing symlink is left as it is, whatever its target.
-func (s *session) ensureSymlink(remote, target string) (bool, error) {
+// An existing symlink is left as it is, whatever its target: someone with
+// server access made it, or devsync made it earlier.
+//
+// A new link must point inside remoteDir or under one of allowed (see
+// checkSymlinkTarget). The target comes from repo content, and upload writes
+// through server symlinks on purpose, so an unchecked link would let a commit
+// write to any file the server user can write.
+func (s *session) ensureSymlink(remote, target, remoteDir string, allowed []string) (bool, error) {
 	fi, err := s.sftp.Lstat(remote)
 	if err == nil {
 		if fi.Mode()&os.ModeSymlink == 0 {
@@ -211,10 +218,93 @@ func (s *session) ensureSymlink(remote, target string) (bool, error) {
 	if err := s.ensureDir(path.Dir(remote)); err != nil {
 		return false, err
 	}
+	if err := s.checkSymlinkTarget(remote, target, remoteDir, allowed); err != nil {
+		return false, err
+	}
 	if err := s.sftp.Symlink(target, remote); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// symlinkRefused is the reason a git symlink was not created on the server.
+type symlinkRefused string
+
+func (e symlinkRefused) Error() string { return string(e) }
+
+// checkSymlinkTarget decides whether a new link at remote may point at target.
+// It works out where the server will resolve the target, and accepts it when
+// that is inside remoteDir or under an allowed path.
+//
+// Cleaning the path text alone is not enough, because the server resolves
+// ".." after following symlinks, not before. Two in-tree links show it: with
+// y -> . at the top of remoteDir, x -> y/.. cleans to remoteDir, but the server
+// resolves it to the folder above remoteDir. So:
+//
+//   - A ".." after a name in the target is refused. Only leading ".." parts
+//     (../../lib) are accepted, so every ".." climbs a real folder.
+//   - A relative target starts from the server's real path of the link's
+//     folder (REALPATH follows symlinks), not from the path text. That folder
+//     can itself be an old symlink.
+//   - The result is compared with remoteDir and with its real path, so a
+//     remoteDir that is a symlink (for example a "current" release link)
+//     still accepts targets written either way.
+//
+// After the leading "..", the target names only folders and links that are
+// inside the tree. A link devsync made passed this check; a link someone made
+// on the server is theirs to point anywhere, as with upload.
+func (s *session) checkSymlinkTarget(remote, target, remoteDir string, allowed []string) error {
+	if dotDotAfterName(target) {
+		return symlinkRefused("the target has .. after a folder name")
+	}
+	resolved := path.Clean(target)
+	if !path.IsAbs(target) {
+		dir, err := s.sftp.RealPath(path.Dir(remote))
+		if err != nil {
+			return err
+		}
+		resolved = path.Join(dir, target)
+	}
+	realRoot, err := s.sftp.RealPath(remoteDir)
+	if err != nil {
+		return err
+	}
+	if underPath(resolved, remoteDir) || underPath(resolved, realRoot) {
+		return nil
+	}
+	for _, a := range allowed {
+		if underPath(resolved, a) {
+			return nil
+		}
+	}
+	return symlinkRefused("it resolves to " + resolved + ", outside the remote folder and the allowed symlink targets")
+}
+
+// dotDotAfterName reports whether a ".." part follows a name part, as in
+// a/../b. Leading ".." parts and "." parts are fine.
+func dotDotAfterName(target string) bool {
+	named := false
+	for _, part := range strings.Split(target, "/") {
+		switch part {
+		case "", ".":
+		case "..":
+			if named {
+				return true
+			}
+		default:
+			named = true
+		}
+	}
+	return false
+}
+
+// underPath reports whether p is root or inside it. Both are clean absolute
+// paths. The match is on whole path parts, so /srv/www2 is not under /srv/www.
+func underPath(p, root string) bool {
+	if root == "/" {
+		return true
+	}
+	return p == root || strings.HasPrefix(p, root+"/")
 }
 
 // execMode returns mode with x added wherever r is set (644 -> 755,
