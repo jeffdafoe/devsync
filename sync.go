@@ -604,16 +604,19 @@ func (a *App) processOne(s *session, j job) error {
 		// Gone before upload, for example an IDE temp file.
 		return nil
 	}
-	// A symlink has ModeSymlink. A junction (and other Windows reparse
-	// points) has ModeIrregular and no ModeDir, so it is also caught here
-	// and its folder is not walked. This check comes before the git symlink
-	// case on purpose: syncSymlink reads the file, and on a real link that
-	// read follows the link.
-	if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+	// This check comes before the git symlink case on purpose: syncSymlink
+	// reads the file, and on a real link that read follows the link.
+	//
+	// A junction is not caught here: Lstat gives it ModeIrregular, without
+	// ModeDir, so it is not walked as a folder and the IsRegular check below
+	// skips it. ModeIrregular is not tested here because Go also sets it on
+	// other reparse points, for example OneDrive placeholder files and
+	// folders; those folders keep ModeDir and are walked as before.
+	if fi.Mode()&os.ModeSymlink != 0 {
 		a.mu.Lock()
 		if !a.linksSkipped[j.rel] {
 			a.linksSkipped[j.rel] = true
-			a.addLogLocked("info", "%s: symlink or junction, not uploaded", j.rel)
+			a.addLogLocked("info", "%s: symlink, not uploaded", j.rel)
 		}
 		a.mu.Unlock()
 		return nil

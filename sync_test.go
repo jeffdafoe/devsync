@@ -88,14 +88,14 @@ func TestProcessOneSkipsLinks(t *testing.T) {
 		}
 	}
 	for _, rel := range []string{"filelink.txt", "dirlink"} {
-		if n := countLogs(a, rel+": symlink or junction"); n != 1 {
+		if n := countLogs(a, rel+": symlink, not uploaded"); n != 1 {
 			t.Errorf("%s: logged %d times, want 1", rel, n)
 		}
 	}
 }
 
 // A junction needs no privilege on Windows, so this case always runs there.
-// Lstat reports it as ModeIrregular, not as a folder.
+// Lstat reports it as ModeIrregular, not as a folder, so it is not walked.
 func TestProcessOneSkipsJunction(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("junctions are Windows only")
