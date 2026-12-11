@@ -60,7 +60,16 @@ jobs:
               if: steps.decide.outputs.tag != ''
               env:
                   TAG: ${{ steps.decide.outputs.tag }}
+              # The "release tags" ruleset stops anyone from deleting or moving
+              # a v* tag, so a tag on the wrong commit could never be taken
+              # back. The conditions above already mean SHA was pushed to main;
+              # this checks it against main as checked out here, before the
+              # tag exists. release.yml checks again.
               run: |
+                  if ! git merge-base --is-ancestor "$SHA" refs/remotes/origin/main; then
+                      echo "::error::$SHA is not on main. No tag."
+                      exit 1
+                  fi
                   gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$SHA" --jq .ref
 
     release:

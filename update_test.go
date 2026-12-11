@@ -154,6 +154,58 @@ func TestUpdateNotOfferedWhenCurrent(t *testing.T) {
 	}
 }
 
+// An older or equal "latest" release must be refused before any download, and
+// so must a tag that the release workflow cannot have made.
+func TestUpdateRefusesNotNewerWithoutDownload(t *testing.T) {
+	cases := []struct {
+		running, tag string
+		wantErr      bool
+	}{
+		{"1.1.0", "v1.0.9", false},
+		{"1.1.0", "v1.1.0", false},
+		{"1.1.0", "v1.1.0-rc1", false},
+		{"1.1.0", "1.2.0", true},
+		{"1.1.0", "v1.2", false},
+		{"1.1.0", "vbanana", false},
+	}
+	for _, c := range cases {
+		setVersion(t, c.running)
+		downloads := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/repos/"+updateRepo+"/releases/latest" {
+				downloads++
+				http.NotFound(w, r)
+				return
+			}
+			json.NewEncoder(w).Encode(githubRelease{TagName: c.tag, Assets: []githubAsset{
+				{Name: updateExeAsset, BrowserDownloadURL: "http://" + r.Host + "/dl/devsync.exe"},
+				{Name: updateChecksumsAsset, BrowserDownloadURL: "http://" + r.Host + "/dl/checksums.txt"},
+			}})
+		}))
+		oldBase := updateAPIBase
+		updateAPIBase = srv.URL
+		u := testUpdater(t)
+		err := u.check()
+		if (err != nil) != c.wantErr {
+			t.Errorf("running %s, tag %s: check err %v", c.running, c.tag, err)
+		}
+		if got := u.snapshot().Available; got != "" {
+			t.Errorf("running %s, tag %s: offered %q", c.running, c.tag, got)
+		}
+		if err := u.install(); err == nil {
+			t.Errorf("running %s, tag %s: install ran", c.running, c.tag)
+		}
+		if downloads != 0 {
+			t.Errorf("running %s, tag %s: %d downloads", c.running, c.tag, downloads)
+		}
+		if got := readFile(t, u.exe); got != "old exe" {
+			t.Errorf("running %s, tag %s: exe holds %q", c.running, c.tag, got)
+		}
+		updateAPIBase = oldBase
+		srv.Close()
+	}
+}
+
 func TestUpdateNeedsChecksums(t *testing.T) {
 	setVersion(t, "1.0.0")
 	fakeRelease(t, "v1.1.0", []byte("new exe"), "")
