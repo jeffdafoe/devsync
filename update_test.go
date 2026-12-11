@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -151,6 +152,65 @@ func TestUpdateNotOfferedWhenCurrent(t *testing.T) {
 		if err := u.install(); err == nil {
 			t.Errorf("running %s: install ran with nothing offered", running)
 		}
+	}
+}
+
+// An older or equal "latest" release must be refused before any download, and
+// so must a tag that the release workflow cannot have made.
+func TestUpdateRefusesNotNewerWithoutDownload(t *testing.T) {
+	cases := []struct {
+		running, tag string
+		wantErr      bool
+	}{
+		{"1.1.0", "v1.0.9", false},
+		{"1.1.0", "v1.1.0", false},
+		{"1.1.0", "v1.1.0-rc1", false},
+		{"1.1.0", "1.2.0", true},
+		{"1.1.0", "v1.2", false},
+		{"1.1.0", "vbanana", false},
+	}
+	for _, c := range cases {
+		t.Run(c.running+" to "+c.tag, func(t *testing.T) {
+			setVersion(t, c.running)
+			// The server handles each request on its own goroutine, so the
+			// counter is atomic.
+			var downloads atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/repos/"+updateRepo+"/releases/latest" {
+					downloads.Add(1)
+					http.NotFound(w, r)
+					return
+				}
+				json.NewEncoder(w).Encode(githubRelease{TagName: c.tag, Assets: []githubAsset{
+					{Name: updateExeAsset, BrowserDownloadURL: "http://" + r.Host + "/dl/devsync.exe"},
+					{Name: updateChecksumsAsset, BrowserDownloadURL: "http://" + r.Host + "/dl/checksums.txt"},
+				}})
+			}))
+			oldBase := updateAPIBase
+			updateAPIBase = srv.URL
+			t.Cleanup(func() {
+				updateAPIBase = oldBase
+				srv.Close()
+			})
+
+			u := testUpdater(t)
+			err := u.check()
+			if (err != nil) != c.wantErr {
+				t.Errorf("check err %v", err)
+			}
+			if got := u.snapshot().Available; got != "" {
+				t.Errorf("offered %q", got)
+			}
+			if err := u.install(); err == nil {
+				t.Error("install ran")
+			}
+			if n := downloads.Load(); n != 0 {
+				t.Errorf("%d downloads", n)
+			}
+			if got := readFile(t, u.exe); got != "old exe" {
+				t.Errorf("exe holds %q", got)
+			}
+		})
 	}
 }
 

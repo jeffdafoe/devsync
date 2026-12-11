@@ -111,7 +111,16 @@ func (u *updater) check() error {
 	if err != nil {
 		return err
 	}
-	latest := strings.TrimPrefix(rel.TagName, "v")
+	// Only a strictly newer version is offered: an older or equal "latest"
+	// (a release made by mistake, or one made to roll users back to a version
+	// with a known hole) is never installed. Release tags start with "v", so
+	// a tag without it is refused; the rest goes through versionNewer, which
+	// refuses a version that does not parse. The format says nothing about
+	// who made the release; that is up to the release workflow and rulesets.
+	latest, ok := strings.CutPrefix(rel.TagName, "v")
+	if !ok {
+		return fmt.Errorf("latest release tag %q does not start with v", rel.TagName)
+	}
 	if !versionNewer(latest, Version) {
 		return nil
 	}

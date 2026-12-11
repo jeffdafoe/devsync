@@ -67,7 +67,30 @@ jobs:
               if: steps.existing.outputs.published != 'true'
               with:
                   ref: refs/tags/${{ inputs.tag || github.ref_name }}
+                  # The full history and every branch, for the check below.
+                  fetch-depth: 0
                   persist-credentials: false
+
+            # Only a commit on main's first-parent history ships. main takes
+            # changes only through pull requests with CI and cannot be
+            # rewritten (the "main" ruleset). This refuses a v* tag on a side
+            # branch, and also a commit that main reaches only through a
+            # merge. It is a second line of defense: a pushed tag runs this
+            # file as it is at the tagged commit, so a commit from before this
+            # step skips it. Restricting who can create v* tags is the control.
+            #
+            # grep without -q reads all of its input: with -q it can exit
+            # early, git then fails on a closed pipe, and pipefail (on in
+            # Actions' bash) turns a match into a failure.
+            - name: Refuse a tag that is not on main's first-parent history
+              if: steps.existing.outputs.published != 'true'
+              run: |
+                  commit=$(git rev-parse "refs/tags/$TAG^{commit}")
+                  if ! git rev-list --first-parent refs/remotes/origin/main | grep -x -F "$commit" > /dev/null; then
+                      echo "::error::$TAG is on commit $commit, which is not on main's first-parent history. No release."
+                      exit 1
+                  fi
+                  echo "$TAG is on commit $commit, which is on main's first-parent history."
 
             - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
               if: steps.existing.outputs.published != 'true'
