@@ -2,8 +2,11 @@ package main
 
 import (
 	"io"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -15,12 +18,17 @@ import (
 // code runs without a real host.
 func memSession(t *testing.T) *session {
 	t.Helper()
+	return memSessionWith(t, sftp.InMemHandler())
+}
+
+func memSessionWith(t *testing.T, h sftp.Handlers) *session {
+	t.Helper()
 	cr, sw := io.Pipe()
 	sr, cw := io.Pipe()
 	srv := sftp.NewRequestServer(struct {
 		io.Reader
 		io.WriteCloser
-	}{sr, sw}, sftp.InMemHandler())
+	}{sr, sw}, h)
 	go srv.Serve()
 	c, err := sftp.NewClientPipe(cr, cw)
 	if err != nil {
@@ -198,6 +206,140 @@ func TestUploadThenDownload(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(out, "app", "a.php"+downloadSuffix)); !os.IsNotExist(err) {
 		t.Fatalf("temp file left behind: %v", err)
 	}
+}
+
+// The server picks the names in a download. On Windows a name with \ or : in
+// it is one name to the server but a path to Windows, and ..\ would write
+// outside the folder the user picked.
+func TestDownloadRefusesUnsafeNames(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip(`\ and : are plain name characters off Windows`)
+	}
+	h := sftp.InMemHandler()
+	h.FileList = hostileLister{FileLister: h.FileList, dir: "/srv/dl", extra: []os.FileInfo{
+		fakeInfo{name: `..\..\..\evil.txt`},
+		fakeInfo{name: `..\..\..\evildir`, dir: true},
+	}}
+	s := memSessionWith(t, h)
+	a := testApp(t, s)
+	put := func(p string) {
+		t.Helper()
+		if err := s.sftp.MkdirAll(path.Dir(p)); err != nil {
+			t.Fatal(err)
+		}
+		f, err := s.sftp.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+	}
+	put("/srv/dl/ok.txt")
+	put("/srv/dl/C:evil.txt")
+	// What the server sends when the client reads the two listed names.
+	put("/evil.txt")
+	put("/evildir/inner.txt")
+
+	out := filepath.Join(a.cfg.LocalDir, "a", "b")
+	if err := os.MkdirAll(out, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p, err := a.planTransfer(transferRequest{SrcDir: "/srv", Names: []string{"dl"}, DstDir: out})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Files != 1 {
+		t.Errorf("plan: %d files; want only ok.txt", p.Files)
+	}
+	if err := a.startTransfer(p.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	waitTransfer(t, a)
+	if _, err := os.Stat(filepath.Join(out, "dl", "ok.txt")); err != nil {
+		t.Errorf("ok.txt not downloaded: %v", err)
+	}
+
+	// A name the user picks at the top comes from the server listing too.
+	p, err = a.planTransfer(transferRequest{SrcDir: "/srv/dl", Names: []string{"C:evil.txt"}, DstDir: out})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Files != 0 {
+		t.Errorf("top-level C:evil.txt planned")
+	}
+
+	filepath.WalkDir(a.cfg.LocalDir, func(q string, d fs.DirEntry, err error) error {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if q == filepath.Join(out, "dl") || q == filepath.Join(out, "dl", "ok.txt") || strings.HasPrefix(out, q) {
+			return nil
+		}
+		t.Errorf("written outside the picked names: %s", q)
+		return nil
+	})
+
+	refused := 0
+	a.mu.Lock()
+	for _, e := range a.log {
+		if e.Kind == "warn" && strings.Contains(e.Text, "not a safe local name") {
+			refused++
+		}
+	}
+	a.mu.Unlock()
+	if refused != 4 {
+		t.Errorf("%d refused names logged; want 4", refused)
+	}
+}
+
+// hostileLister adds names to one server listing. The in-memory server cannot
+// store them itself: on Windows it cleans \ in a path as a separator.
+type hostileLister struct {
+	sftp.FileLister
+	dir   string
+	extra []os.FileInfo
+}
+
+func (h hostileLister) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
+	l, err := h.FileLister.Filelist(r)
+	if err != nil || r.Method != "List" || r.Filepath != h.dir {
+		return l, err
+	}
+	buf := make([]os.FileInfo, 100)
+	n, _ := l.ListAt(buf, 0)
+	return listerAt(append(buf[:n], h.extra...)), nil
+}
+
+type listerAt []os.FileInfo
+
+func (l listerAt) ListAt(f []os.FileInfo, off int64) (int, error) {
+	if off >= int64(len(l)) {
+		return 0, io.EOF
+	}
+	n := copy(f, l[off:])
+	if n < len(f) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+type fakeInfo struct {
+	name string
+	dir  bool
+}
+
+func (f fakeInfo) Name() string       { return f.name }
+func (f fakeInfo) Size() int64        { return 1 }
+func (f fakeInfo) ModTime() time.Time { return time.Now() }
+func (f fakeInfo) IsDir() bool        { return f.dir }
+func (f fakeInfo) Sys() any           { return nil }
+func (f fakeInfo) Mode() fs.FileMode {
+	if f.dir {
+		return fs.ModeDir | 0o755
+	}
+	return 0o644
 }
 
 func TestStalePlanRefused(t *testing.T) {

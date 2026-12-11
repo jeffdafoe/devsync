@@ -65,8 +65,9 @@ type transferPlan struct {
 	Samples  []string `json:"samples"`
 	Links    int      `json:"links"`
 
-	items []transferItem
-	dirs  []string // destination folders, parents first
+	items   []transferItem
+	dirs    []string // destination folders, parents first
+	refused []string // server paths with names Windows cannot hold safely
 }
 
 type transferState struct {
@@ -283,6 +284,9 @@ func (a *App) planTransfer(req transferRequest) (*transferPlan, error) {
 		if err := walkRemote(s, p, src, dst, req.Names); err != nil {
 			return nil, err
 		}
+		for _, r := range p.refused {
+			a.addLog("warn", "Manual download: %s: not a safe local name; skipped", r)
+		}
 		markLocalExisting(p)
 	}
 
@@ -355,11 +359,24 @@ func (a *App) walkLocal(p *transferPlan, srcDir, dstDir string, names []string) 
 	return nil
 }
 
-func walkRemote(s *session, p *transferPlan, srcDir, dstDir string, names []string) error {
-	prefix := srcDir
-	if !strings.HasSuffix(prefix, "/") {
-		prefix += "/"
+// downloadTarget gives the local path for a server path below srcDir. The
+// names come from the server, and \ and : are plain name characters there.
+// On Windows, ..\ in a name would put the file outside dstDir, and C:x would
+// make an alternate data stream. filepath.Localize refuses those, ., .. and
+// device names such as NUL. A path that is not below srcDir is refused too.
+func downloadTarget(srcDir, dstDir, remote string) (string, bool) {
+	rel, ok := strings.CutPrefix(remote, strings.TrimSuffix(srcDir, "/")+"/")
+	if !ok {
+		return "", false
 	}
+	local, err := filepath.Localize(rel)
+	if err != nil {
+		return "", false
+	}
+	return filepath.Join(dstDir, local), true
+}
+
+func walkRemote(s *session, p *transferPlan, srcDir, dstDir string, names []string) error {
 	for _, name := range names {
 		root := path.Join(srcDir, name)
 		fi, err := s.sftp.Lstat(root)
@@ -367,7 +384,12 @@ func walkRemote(s *session, p *transferPlan, srcDir, dstDir string, names []stri
 			return err
 		}
 		if fi.Mode().IsRegular() {
-			p.items = append(p.items, transferItem{src: root, dst: filepath.Join(dstDir, name), size: fi.Size(), mtime: fi.ModTime()})
+			dst, ok := downloadTarget(srcDir, dstDir, root)
+			if !ok {
+				p.refused = append(p.refused, root)
+				continue
+			}
+			p.items = append(p.items, transferItem{src: root, dst: dst, size: fi.Size(), mtime: fi.ModTime()})
 			continue
 		}
 		if !fi.IsDir() {
@@ -381,7 +403,14 @@ func walkRemote(s *session, p *transferPlan, srcDir, dstDir string, names []stri
 				return err
 			}
 			st := w.Stat()
-			dst := filepath.Join(dstDir, filepath.FromSlash(strings.TrimPrefix(w.Path(), prefix)))
+			dst, ok := downloadTarget(srcDir, dstDir, w.Path())
+			if !ok {
+				p.refused = append(p.refused, w.Path())
+				// SkipDir does nothing for a file. A refused folder is not
+				// read, so nothing under it is downloaded.
+				w.SkipDir()
+				continue
+			}
 			if st.IsDir() {
 				p.dirs = append(p.dirs, dst)
 				continue
