@@ -3,10 +3,13 @@ package main
 import (
 	"errors"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/pkg/sftp"
 )
 
 func TestRemoteDelete(t *testing.T) {
@@ -147,5 +150,185 @@ func TestRecycle(t *testing.T) {
 	}
 	if _, err := os.Lstat(keep); err != nil {
 		t.Errorf("unselected file is gone: %v", err)
+	}
+}
+
+// linkLister adds symlink resolution to RealPath on the in-memory server,
+// which otherwise returns the path as given. OpenSSH resolves symlinks there,
+// and the delete guard depends on it. RealPath of fail is an error.
+type linkLister struct {
+	memLister
+	fail string
+}
+
+type memLister interface {
+	sftp.FileLister
+	sftp.LstatFileLister
+	sftp.ReadlinkFileLister
+}
+
+func (l linkLister) RealPath(p string) (string, error) {
+	if p == l.fail {
+		return "", os.ErrPermission
+	}
+	out := "/"
+	parts := strings.Split(strings.Trim(path.Clean(p), "/"), "/")
+	for hops := 0; len(parts) > 0; {
+		next := path.Join(out, parts[0])
+		parts = parts[1:]
+		target, err := l.Readlink(next)
+		if err != nil {
+			out = next
+			continue
+		}
+		if hops++; hops > 10 {
+			return "", errors.New("too many symlinks")
+		}
+		if !path.IsAbs(target) {
+			target = path.Join(out, target)
+		}
+		parts = append(strings.Split(strings.Trim(target, "/"), "/"), parts...)
+		out = "/"
+	}
+	return out, nil
+}
+
+func linkSession(t *testing.T, fail string) *session {
+	t.Helper()
+	h := sftp.InMemHandler()
+	h.FileList = linkLister{memLister: h.FileList.(memLister), fail: fail}
+	return memSessionWith(t, h)
+}
+
+// A folder opened through a server symlink must not get around Never delete
+// (issue #19): the check also runs on the resolved path.
+func TestRemoteDeleteThroughSymlink(t *testing.T) {
+	s := linkSession(t, "")
+	a := testApp(t, s)
+	a.cfg.RemoteDir = "/srv/main"
+	a.cfg.DeleteProtect = []string{"storage/"}
+	if err := s.sftp.MkdirAll("/srv/main/storage/app/public"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.sftp.MkdirAll("/srv/main/public"); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"/srv/main/storage/app/public/photo.jpg", "/srv/main/public/index.php"} {
+		w, err := s.sftp.Create(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Close()
+	}
+	if err := s.sftp.Symlink("/srv/main/storage/app/public", "/srv/main/public/storage"); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := a.planDelete(deleteRequest{Remote: true, Dir: "/srv/main/public/storage", Names: []string{"photo.jpg"}})
+	if err == nil || !strings.Contains(err.Error(), "Never delete") {
+		t.Fatalf("delete inside a symlink to a protected folder: err %v", err)
+	}
+	if _, err := s.sftp.Lstat("/srv/main/storage/app/public/photo.jpg"); err != nil {
+		t.Fatalf("protected file is gone: %v", err)
+	}
+
+	// The symlink itself is not under Never delete: it is removed, and what
+	// it points at stays.
+	p, err := a.planDelete(deleteRequest{Remote: true, Dir: "/srv/main/public", Names: []string{"storage"}})
+	if err != nil {
+		t.Fatalf("delete of the symlink itself: %v", err)
+	}
+	if p.Files != 1 || p.Dirs != 0 {
+		t.Fatalf("plan: %d files, %d folders; want 1, 0", p.Files, p.Dirs)
+	}
+	if err := a.startDelete(p.ID); err != nil {
+		t.Fatal(err)
+	}
+	waitTransfer(t, a)
+	if _, err := s.sftp.Lstat("/srv/main/public/storage"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("symlink still there: %v", err)
+	}
+	if _, err := s.sftp.Lstat("/srv/main/storage/app/public/photo.jpg"); err != nil {
+		t.Fatalf("symlink target is gone: %v", err)
+	}
+}
+
+// A remote folder that is itself a symlink still matches its Never delete
+// paths when they are reached by the resolved path.
+func TestRemoteDeleteSymlinkedRemoteDir(t *testing.T) {
+	s := linkSession(t, "")
+	a := testApp(t, s)
+	a.cfg.RemoteDir = "/srv/main"
+	a.cfg.DeleteProtect = []string{"lib/"}
+	for _, d := range []string{"/data/main/lib", "/srv"} {
+		if err := s.sftp.MkdirAll(d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := s.sftp.Create("/data/main/lib/core.php")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	if err := s.sftp.Symlink("/data/main", "/srv/main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.planDelete(deleteRequest{Remote: true, Dir: "/data/main/lib", Names: []string{"core.php"}}); err == nil {
+		t.Fatal("protected file reached by the resolved remote folder was planned")
+	}
+}
+
+func TestRemoteDeleteRealPathFailRefuses(t *testing.T) {
+	s := linkSession(t, "/srv/x")
+	a := testApp(t, s)
+	if err := s.sftp.MkdirAll("/srv/x"); err != nil {
+		t.Fatal(err)
+	}
+	w, err := s.sftp.Create("/srv/x/a.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	if _, err := a.planDelete(deleteRequest{Remote: true, Dir: "/srv/x", Names: []string{"a.txt"}}); err == nil {
+		t.Fatal("delete was planned without a resolved path")
+	}
+	if e := lastLog(a); e.Kind != "warn" || !strings.Contains(e.Text, "cannot resolve") {
+		t.Fatalf("log: %+v", e)
+	}
+}
+
+// A watched deletion of only folders is held when the limit is 0, which the
+// settings describe as "always ask" (issue #19). Above 0 the limit counts
+// files, so the same batch goes ahead.
+func TestWatchFolderOnlyDeleteHold(t *testing.T) {
+	for _, limit := range []int{0, 5} {
+		s := memSession(t)
+		a := testApp(t, s)
+		a.cfg.DeleteEnabled = true
+		a.cfg.DeleteDirs = []string{"app"}
+		a.cfg.ProtectGitignored = false
+		a.cfg.DeleteConfirmOver = limit
+		if err := s.sftp.MkdirAll("/srv/app/old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.deleteOrReview(s, nil, []string{"app/old"}, nil, "watch"); err != nil {
+			t.Fatal(err)
+		}
+		_, statErr := s.sftp.Lstat("/srv/app/old")
+		a.mu.Lock()
+		held := a.reviewDirs["app/old"]
+		a.mu.Unlock()
+		if limit == 0 {
+			if !held || statErr != nil {
+				t.Errorf("limit 0: held %v, stat %v; want held and still on the server", held, statErr)
+			}
+			if text := lastLog(a).Text; !strings.Contains(text, "1 empty folder to remove") {
+				t.Errorf("limit 0: log %q", text)
+			}
+			continue
+		}
+		if held || !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("limit %d: held %v, stat %v; want removed", limit, held, statErr)
+		}
 	}
 }

@@ -37,7 +37,12 @@ type deletePlan struct {
 
 // remoteProtected says why full may not be deleted, or "" when it may.
 func (a *App) remoteProtected(full string) string {
-	root := a.cfg.RemoteDir
+	return a.protectedUnder(full, a.cfg.RemoteDir)
+}
+
+// protectedUnder is remoteProtected with the remote folder given as root, so
+// the same rules can run on paths with server symlinks resolved.
+func (a *App) protectedUnder(full, root string) string {
 	if full == "/" || full == root || strings.HasPrefix(root, full+"/") {
 		return "is the remote folder or holds it"
 	}
@@ -59,6 +64,31 @@ func (a *App) remoteProtected(full string) string {
 		}
 	}
 	return ""
+}
+
+// resolveForDelete returns dir and root with server symlinks resolved. The
+// file panel follows server symlinks, so a folder opened through one has a
+// path outside a Never delete path while its contents are inside it; the
+// check must also run on the resolved path. Local deletes need no such step:
+// they never follow links.
+//
+// root is resolved once per connection and kept; a failed lookup is not
+// kept, so the next delete asks again.
+func (s *session) resolveForDelete(dir, root string) (string, string, error) {
+	realDir, err := s.sftp.RealPath(dir)
+	if err != nil {
+		return "", "", err
+	}
+	s.rootMu.Lock()
+	defer s.rootMu.Unlock()
+	if s.rootFor != root {
+		realRoot, err := s.sftp.RealPath(root)
+		if err != nil {
+			return "", "", err
+		}
+		s.rootFor, s.realRoot = root, path.Clean(realRoot)
+	}
+	return path.Clean(realDir), s.realRoot, nil
 }
 
 func (a *App) localProtected(full string) string {
@@ -111,11 +141,25 @@ func (a *App) walkRemoteDelete(p *deletePlan, reqDir string) error {
 		return err
 	}
 	p.Dir = dir
+	realDir, realRoot, err := s.resolveForDelete(dir, a.cfg.RemoteDir)
+	if err != nil {
+		// Without the resolved paths the Never delete check cannot be
+		// trusted, so the delete is refused.
+		a.addLog("warn", "Manual delete refused: cannot resolve %s on the server: %v", dir, err)
+		return fmt.Errorf("not deleted: cannot check %s against Never delete (%v); use PuTTY for it", dir, err)
+	}
 	for _, name := range p.Names {
 		full := path.Join(dir, name)
 		if why := a.remoteProtected(full); why != "" {
 			a.addLog("warn", "Manual delete refused: %s %s", full, why)
 			return fmt.Errorf("not deleted: %s %s; use PuTTY for it", full, why)
+		}
+		// The selected name itself is not resolved: a selected symlink is
+		// removed itself, not what it points at.
+		real := path.Join(realDir, name)
+		if why := a.protectedUnder(real, realRoot); why != "" {
+			a.addLog("warn", "Manual delete refused: %s (on the server %s) %s", full, real, why)
+			return fmt.Errorf("not deleted: %s (on the server %s) %s; use PuTTY for it", full, real, why)
 		}
 		p.paths = append(p.paths, full)
 		fi, err := s.sftp.Lstat(full)
