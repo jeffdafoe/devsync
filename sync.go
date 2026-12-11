@@ -94,6 +94,9 @@ type App struct {
 	log    []logEntry
 	logSeq int
 
+	// Local links the watcher skipped, so each is logged only once.
+	linksSkipped map[string]bool
+
 	sess *session // the live connection, for the transfer screen
 	xfer transferState
 	hwnd uintptr // main window, owner of shell dialogs
@@ -116,6 +119,8 @@ func newApp(cfg *Config) *App {
 		removalsReady: map[string]bool{},
 		review:        map[string]bool{},
 		reviewDirs:    map[string]bool{},
+
+		linksSkipped: map[string]bool{},
 
 		wake:     make(chan struct{}, 1),
 		retryNow: make(chan struct{}, 1),
@@ -276,7 +281,9 @@ func (a *App) debounceLoop() {
 
 		var ready []job
 		for _, j := range ripe {
-			fi, err := os.Stat(a.localPath(j.rel))
+			// Lstat, not Stat: a link to a folder must not read as a folder.
+			// processOne skips links.
+			fi, err := os.Lstat(a.localPath(j.rel))
 			if err != nil {
 				continue
 			}
@@ -589,9 +596,33 @@ func (a *App) finishBatchLocked() {
 }
 
 func (a *App) processOne(s *session, j job) error {
-	fi, err := os.Stat(a.localPath(j.rel))
+	// Lstat, not Stat: Stat follows a link, so a file link would upload the
+	// file it points to, which can be outside LocalDir. Full sync skips links
+	// too (its walk uses lstat), so the watcher does the same.
+	//
+	// Limit: this skips a link at the queued path at the time of the check.
+	// Lstat still follows a link or junction in a parent folder, and the
+	// path can change between this check and the later read or walk.
+	fi, err := os.Lstat(a.localPath(j.rel))
 	if err != nil {
 		// Gone before upload, for example an IDE temp file.
+		return nil
+	}
+	// This check comes before the git symlink case on purpose: syncSymlink
+	// reads the file, and on a real link that read follows the link.
+	//
+	// A junction is not caught here: Lstat gives it ModeIrregular, without
+	// ModeDir, so it is not walked as a folder and the IsRegular check below
+	// skips it. ModeIrregular is not tested here because Go also sets it on
+	// other reparse points, for example OneDrive placeholder files and
+	// folders; those folders keep ModeDir and are walked as before.
+	if fi.Mode()&os.ModeSymlink != 0 {
+		a.mu.Lock()
+		if !a.linksSkipped[j.rel] {
+			a.linksSkipped[j.rel] = true
+			a.addLogLocked("info", "%s: symlink, not uploaded", j.rel)
+		}
+		a.mu.Unlock()
 		return nil
 	}
 	if fi.IsDir() {
