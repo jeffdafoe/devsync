@@ -94,6 +94,34 @@ func TestProcessOneSkipsLinks(t *testing.T) {
 	}
 }
 
+// A path git stores as a symlink can be checked out as a real link
+// (core.symlinks=true). syncSymlink reads the local file to get the target,
+// and on a real link that read returns the content of the file it points
+// to. The link check must come first so that read never happens.
+func TestProcessOneSkipsRealGitSymlink(t *testing.T) {
+	s := memSession(t)
+	a := testApp(t, s)
+	if !a.cfg.SkipGitSymlinks || !a.cfg.CreateSymlinks {
+		t.Fatal("test needs SkipGitSymlinks and CreateSymlinks on")
+	}
+	outside := t.TempDir()
+	writeFile(t, filepath.Join(outside, "secret.txt"), "secret-content", time.Now())
+	makeLink(t, filepath.Join(outside, "secret.txt"), filepath.Join(a.cfg.LocalDir, "gitlink"))
+	a.git.mu.Lock()
+	a.git.symlinks["gitlink"] = true
+	a.git.mu.Unlock()
+
+	if err := a.processOne(s, job{rel: "gitlink"}); err != nil {
+		t.Fatal(err)
+	}
+	if remoteExists(t, s, "/srv/gitlink") {
+		t.Error("/srv/gitlink was created from a real local link")
+	}
+	if n := countLogs(a, "secret-content"); n != 0 {
+		t.Error("the link target's content appears in the log")
+	}
+}
+
 // A junction needs no privilege on Windows, so this case always runs there.
 // Lstat reports it as ModeIrregular, not as a folder, so it is not walked.
 func TestProcessOneSkipsJunction(t *testing.T) {
