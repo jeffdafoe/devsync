@@ -158,8 +158,8 @@ cmp -s "$WORK/checksums.txt" "$WORK/checksums.expected" ||
 
 # 3. Build the tag here. Keep this the same as the Build step of release.yml.
 # The environment is set so that nothing from the signer's own Go settings
-# changes the exe. -c core.autocrlf=false: .gitattributes already keeps the
-# embedded files LF.
+# changes the exe. core.autocrlf=false keeps the checkout LF, as release.yml
+# does: CRLF would change the embedded ui.html and the build ID.
 echo "Building $TAG here to compare"
 git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$TAG" \
     -c core.autocrlf=false "https://github.com/$REPO.git" "$WORK/src" ||

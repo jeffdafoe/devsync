@@ -72,6 +72,15 @@ jobs:
                   fi
                   echo "draft=$draft" >> "$GITHUB_OUTPUT"
 
+            # GitHub's Windows runners set core.autocrlf=true, which checks
+            # out every text file with CRLF. That changes the exe: the
+            # embedded ui.html, and the build ID, which hashes the sources.
+            # sign-release.sh builds from an LF checkout and must get the
+            # same exe, so this checkout keeps LF, as in the repository.
+            - name: Keep LF line ends in the checkout
+              if: steps.existing.outputs.published != 'true'
+              run: git config --global core.autocrlf false
+
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               if: steps.existing.outputs.published != 'true'
               with:
@@ -118,8 +127,7 @@ jobs:
             # The build is reproducible: sign-release.sh builds the tagged
             # commit again on the signer's machine and signs only when its
             # exe is byte for byte this one. Keep the command, the flags and
-            # CGO_ENABLED the same as there. .gitattributes keeps the
-            # embedded files LF in every checkout.
+            # CGO_ENABLED the same as there.
             - name: Build
               if: steps.existing.outputs.published != 'true'
               env:
