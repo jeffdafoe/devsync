@@ -362,11 +362,12 @@ func (a *App) walkLocal(p *transferPlan, srcDir, dstDir string, names []string) 
 // downloadTarget gives the local path for a server path below srcDir. The
 // names come from the server, and \ and : are plain name characters there.
 // On Windows, ..\ in a name would put the file outside dstDir, and C:x would
-// make an alternate data stream. filepath.Localize refuses those, ., .. and
-// device names such as NUL. A path that is not below srcDir is refused too.
+// make an alternate data stream. filepath.Localize refuses those, empty and
+// .. elements, and device names such as NUL. A path that is not below srcDir
+// is refused too.
 func downloadTarget(srcDir, dstDir, remote string) (string, bool) {
 	rel, ok := strings.CutPrefix(remote, strings.TrimSuffix(srcDir, "/")+"/")
-	if !ok {
+	if !ok || rel == "." {
 		return "", false
 	}
 	local, err := filepath.Localize(rel)
@@ -374,6 +375,18 @@ func downloadTarget(srcDir, dstDir, remote string) (string, bool) {
 		return "", false
 	}
 	return filepath.Join(dstDir, local), true
+}
+
+// safeName reports whether a name from a server listing is one plain name.
+// pkg/sftp keeps only the last element of a listed name, so x/.. arrives as
+// "..", and the walker's path.Join steps up one folder before downloadTarget
+// sees the path. So the name is checked by itself too.
+func safeName(name string) bool {
+	if name == "." || strings.Contains(name, "/") {
+		return false
+	}
+	_, err := filepath.Localize(name)
+	return err == nil
 }
 
 func walkRemote(s *session, p *transferPlan, srcDir, dstDir string, names []string) error {
@@ -404,7 +417,7 @@ func walkRemote(s *session, p *transferPlan, srcDir, dstDir string, names []stri
 			}
 			st := w.Stat()
 			dst, ok := downloadTarget(srcDir, dstDir, w.Path())
-			if !ok {
+			if !ok || !safeName(st.Name()) {
 				p.refused = append(p.refused, w.Path())
 				// SkipDir does nothing for a file. A refused folder is not
 				// read, so nothing under it is downloaded.

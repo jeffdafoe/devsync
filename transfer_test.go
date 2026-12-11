@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -216,10 +217,15 @@ func TestDownloadRefusesUnsafeNames(t *testing.T) {
 		t.Skip(`\ and : are plain name characters off Windows`)
 	}
 	h := sftp.InMemHandler()
-	h.FileList = hostileLister{FileLister: h.FileList, dir: "/srv/dl", extra: []os.FileInfo{
-		fakeInfo{name: `..\..\..\evil.txt`},
-		fakeInfo{name: `..\..\..\evildir`, dir: true},
+	lister := &hostileLister{FileLister: h.FileList, extra: map[string][]os.FileInfo{
+		"/srv/dl": {
+			fakeInfo{name: `..\..\..\evil.txt`},
+			fakeInfo{name: `..\..\..\evildir`, dir: true},
+		},
+		// The client keeps only "..", which would walk /srv/dl again.
+		"/srv/dl/sub": {fakeInfo{name: "x/..", dir: true}},
 	}}
+	h.FileList = lister
 	s := memSessionWith(t, h)
 	a := testApp(t, s)
 	put := func(p string) {
@@ -241,12 +247,27 @@ func TestDownloadRefusesUnsafeNames(t *testing.T) {
 	// What the server sends when the client reads the two listed names.
 	put("/evil.txt")
 	put("/evildir/inner.txt")
+	if err := s.sftp.MkdirAll("/srv/dl/sub"); err != nil {
+		t.Fatal(err)
+	}
 
 	out := filepath.Join(a.cfg.LocalDir, "a", "b")
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	p, err := a.planTransfer(transferRequest{SrcDir: "/srv", Names: []string{"dl"}, DstDir: out})
+	// Without the name check the walk goes round /srv/dl for ever.
+	var p *transferPlan
+	var err error
+	planned := make(chan struct{})
+	go func() {
+		p, err = a.planTransfer(transferRequest{SrcDir: "/srv", Names: []string{"dl"}, DstDir: out})
+		close(planned)
+	}()
+	select {
+	case <-planned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the plan did not end")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,16 +291,33 @@ func TestDownloadRefusesUnsafeNames(t *testing.T) {
 		t.Errorf("top-level C:evil.txt planned")
 	}
 
+	allowed := map[string]bool{
+		a.cfg.LocalDir:                     true,
+		filepath.Join(a.cfg.LocalDir, "a"): true,
+		out:                                true,
+		filepath.Join(out, "dl"):           true,
+		filepath.Join(out, "dl", "sub"):    true,
+		filepath.Join(out, "dl", "ok.txt"): true,
+	}
 	filepath.WalkDir(a.cfg.LocalDir, func(q string, d fs.DirEntry, err error) error {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if q == filepath.Join(out, "dl") || q == filepath.Join(out, "dl", "ok.txt") || strings.HasPrefix(out, q) {
-			return nil
+		if !allowed[q] {
+			t.Errorf("written outside the picked names: %s", q)
 		}
-		t.Errorf("written outside the picked names: %s", q)
 		return nil
 	})
+
+	// The server resolves the refused folder's name to /evildir. It is never
+	// read, so nothing under it is even listed.
+	lister.mu.Lock()
+	for _, d := range lister.listed {
+		if d == "/evildir" {
+			t.Error("the refused folder was read")
+		}
+	}
+	lister.mu.Unlock()
 
 	refused := 0
 	a.mu.Lock()
@@ -289,27 +327,60 @@ func TestDownloadRefusesUnsafeNames(t *testing.T) {
 		}
 	}
 	a.mu.Unlock()
-	if refused != 4 {
-		t.Errorf("%d refused names logged; want 4", refused)
+	if refused != 5 {
+		t.Errorf("%d refused names logged; want 5", refused)
 	}
 }
 
-// hostileLister adds names to one server listing. The in-memory server cannot
+func TestDownloadTarget(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip(`\ and : are plain name characters off Windows`)
+	}
+	if got, ok := downloadTarget("/", `C:\d`, "/x/y"); !ok || got != `C:\d\x\y` {
+		t.Errorf("source /: %q %v", got, ok)
+	}
+	if got, ok := downloadTarget("/srv", `C:\d`, "/srv/x"); !ok || got != `C:\d\x` {
+		t.Errorf("plain: %q %v", got, ok)
+	}
+	for _, bad := range []string{"/srv", "/srv/", "/srv2/x", "/other/x", `/srv/a\b`, "/srv/C:x", "/srv/nul", "/srv/a//b"} {
+		if got, ok := downloadTarget("/srv", `C:\d`, bad); ok {
+			t.Errorf("accepted %q as %q", bad, got)
+		}
+	}
+	for _, bad := range []string{"", ".", "..", "a/b", "../x", `a\b`, "C:x", "nul"} {
+		if safeName(bad) {
+			t.Errorf("safe name: %q", bad)
+		}
+	}
+	if !safeName("a.txt") {
+		t.Error("a.txt refused")
+	}
+}
+
+// hostileLister adds names to server listings. The in-memory server cannot
 // store them itself: on Windows it cleans \ in a path as a separator.
 type hostileLister struct {
 	sftp.FileLister
-	dir   string
-	extra []os.FileInfo
+	extra map[string][]os.FileInfo // by folder
+
+	mu     sync.Mutex
+	listed []string // folders the client read
 }
 
-func (h hostileLister) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
+func (h *hostileLister) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
+	if r.Method == "List" {
+		h.mu.Lock()
+		h.listed = append(h.listed, r.Filepath)
+		h.mu.Unlock()
+	}
 	l, err := h.FileLister.Filelist(r)
-	if err != nil || r.Method != "List" || r.Filepath != h.dir {
+	extra := h.extra[r.Filepath]
+	if err != nil || r.Method != "List" || extra == nil {
 		return l, err
 	}
 	buf := make([]os.FileInfo, 100)
 	n, _ := l.ListAt(buf, 0)
-	return listerAt(append(buf[:n], h.extra...)), nil
+	return listerAt(append(buf[:n], extra...)), nil
 }
 
 type listerAt []os.FileInfo
