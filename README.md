@@ -104,7 +104,14 @@ without that click.
 
 The build is reproducible: the same commit and Go version give the same exe
 on the maintainer's machine as in GitHub Actions. Both builds use an LF
-checkout and `CGO_ENABLED=0`.
+checkout, `CGO_ENABLED=0`, `-trimpath`, the same `-ldflags` (with the
+version) and the committed `rsrc_windows_amd64.syso`.
+
+The rebuild shows that the release is what the approved commit builds to. It
+does not check the commit's dependencies: both builds download the same
+modules, which `go.sum` pins, so a malicious module version already in
+`go.sum` goes into both exes and the rebuild matches. Dependency changes are
+reviewed in their pull requests (see [Security](#security)).
 
 The private key stays on the maintainer's machine. GitHub never has it. So
 the release workflow, or anyone with write access to the repository, can

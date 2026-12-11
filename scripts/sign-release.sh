@@ -20,7 +20,8 @@
 #      release.yml, and goes on only when this exe, the draft's exe and the
 #      entry in checksums.txt are the same. So the signature is for what the
 #      approved commit builds to, not for whatever the release workflow
-#      uploaded;
+#      uploaded. It does not check the dependencies: a malicious module
+#      version already in go.sum goes into both builds, and they match;
 #   4. signs the exact bytes of checksums.txt with the Ed25519 private key
 #      in the file RELEASE_SIGNING_KEY names (pure Ed25519, 64 raw bytes),
 #      and verifies the signature with release-ed25519.pub, the public key
