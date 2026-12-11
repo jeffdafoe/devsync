@@ -32,9 +32,18 @@ const (
 	updateRepo = "jeffdafoe/devsync"
 
 	// The two files that the release workflow attaches to each release.
-	// checksums.txt holds "<sha256 hex>  devsync.exe".
+	// checksums.txt holds a header line that names the release (see
+	// releaseHeaderPrefix) and "<sha256 hex>  devsync.exe".
 	updateExeAsset       = "devsync.exe"
 	updateChecksumsAsset = "checksums.txt"
+
+	// releaseHeaderPrefix starts the line of checksums.txt that names the
+	// release: "# devsync release v1.2.3". The signature covers it, so a
+	// signed checksums.txt is good only for its own tag: an older signed
+	// release published again under a newer tag is refused. The product name
+	// stops a checksums.txt that the same key signed for another project.
+	// sha256sum -c skips lines that start with "#".
+	releaseHeaderPrefix = "# devsync release "
 
 	// updateSignatureAsset is the Ed25519 signature over the exact bytes of
 	// checksums.txt, 64 raw bytes. The release workflow does not make it: the
@@ -117,6 +126,7 @@ type updater struct {
 	// the page reads the status every 250 ms from another one.
 	mu           sync.Mutex
 	status       updateStatus
+	tag          string
 	exeURL       string
 	checksumsURL string
 	signatureURL string
@@ -192,6 +202,7 @@ func (u *updater) check() error {
 	isNew := u.status.Available != latest
 	u.status.Available = latest
 	u.status.Blocked = blocked
+	u.tag = rel.TagName
 	u.exeURL = exeURL
 	u.checksumsURL = checksumsURL
 	u.signatureURL = signatureURL
@@ -224,13 +235,14 @@ func (u *updater) install() error {
 	u.status.Installing = true
 	u.status.Error = ""
 	version := u.status.Available
+	tag := u.tag
 	exeURL := u.exeURL
 	checksumsURL := u.checksumsURL
 	signatureURL := u.signatureURL
 	u.mu.Unlock()
 
 	u.log("info", "Downloading version %s", version)
-	err := downloadAndReplace(u.exe, exeURL, checksumsURL, signatureURL)
+	err := downloadAndReplace(u.exe, tag, exeURL, checksumsURL, signatureURL)
 
 	u.mu.Lock()
 	u.status.Installing = false
@@ -328,14 +340,15 @@ func parseVersion(v string) (nums [3]int, pre bool, ok bool) {
 }
 
 // downloadAndReplace checks the release's checksums.txt against its
-// signature, downloads the new exe next to the running one, checks the exe's
-// SHA-256 against checksums.txt, and only then swaps the two files.
-func downloadAndReplace(exe, exeURL, checksumsURL, signatureURL string) error {
+// signature and its tag, downloads the new exe next to the running one,
+// checks the exe's SHA-256 against checksums.txt, and only then swaps the
+// two files.
+func downloadAndReplace(exe, tag, exeURL, checksumsURL, signatureURL string) error {
 	client := &http.Client{Timeout: 5 * time.Minute}
 
-	// The small files first: a release with a bad signature or no usable
-	// entry fails before the big download.
-	want, err := fetchExpectedDigest(client, checksumsURL, signatureURL)
+	// The small files first: a release with a bad signature, a checksums.txt
+	// for another tag or no usable entry fails before the big download.
+	want, err := fetchExpectedDigest(client, tag, checksumsURL, signatureURL)
 	if err != nil {
 		return err
 	}
@@ -397,9 +410,9 @@ func swapExe(exe, newPath string) error {
 }
 
 // fetchExpectedDigest downloads checksums.txt and checksums.txt.sig, checks
-// the signature over the exact bytes of checksums.txt, and only then returns
-// the SHA-256 listed for devsync.exe.
-func fetchExpectedDigest(client *http.Client, checksumsURL, signatureURL string) ([]byte, error) {
+// the signature over the exact bytes of checksums.txt and that checksums.txt
+// names tag, and only then returns the SHA-256 listed for devsync.exe.
+func fetchExpectedDigest(client *http.Client, tag, checksumsURL, signatureURL string) ([]byte, error) {
 	if signatureURL == "" {
 		return nil, fmt.Errorf("the release has no %s", updateSignatureAsset)
 	}
@@ -414,7 +427,28 @@ func fetchExpectedDigest(client *http.Client, checksumsURL, signatureURL string)
 	if err := verifyChecksumsSignature(body, sig); err != nil {
 		return nil, err
 	}
+	if err := checkReleaseHeader(body, tag); err != nil {
+		return nil, err
+	}
 	return parseChecksums(body, updateExeAsset)
+}
+
+// checkReleaseHeader checks that checksums.txt has exactly one header line
+// and that it names tag, the tag of the release being installed.
+func checkReleaseHeader(body []byte, tag string) error {
+	var named []string
+	for _, line := range strings.Split(string(body), "\n") {
+		if rest, ok := strings.CutPrefix(strings.TrimRight(line, "\r"), releaseHeaderPrefix); ok {
+			named = append(named, rest)
+		}
+	}
+	if len(named) != 1 {
+		return fmt.Errorf("%s must have one %q line, and has %d", updateChecksumsAsset, releaseHeaderPrefix+tag, len(named))
+	}
+	if named[0] != tag {
+		return fmt.Errorf("%s is signed for release %q, not %s", updateChecksumsAsset, named[0], tag)
+	}
+	return nil
 }
 
 // fetchSmallFile downloads a release file of at most max bytes.
@@ -460,9 +494,10 @@ func verifyChecksumsSignature(checksums, sig []byte) error {
 	return nil
 }
 
-// parseChecksums finds name in a checksums.txt body. Each line is
+// parseChecksums finds name in a checksums.txt body. Each entry is
 // "<sha256 hex>  <file name>" (the sha256sum format; a leading "*" on the
-// name marks binary mode and is ignored). It fails when the file has no
+// name marks binary mode and is ignored). Other lines, such as the header,
+// are skipped. It fails when the file has no
 // entry for name, when the entry is not a SHA-256, or when two entries for
 // name disagree.
 func parseChecksums(body []byte, name string) ([]byte, error) {

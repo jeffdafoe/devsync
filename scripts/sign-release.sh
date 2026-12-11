@@ -4,27 +4,38 @@
 # Usage: RELEASE_SIGNING_KEY=<private key file> scripts/sign-release.sh vX.Y.Z
 #
 # release.yml leaves each release as a draft with devsync.exe and
-# checksums.txt. This script:
+# checksums.txt (a "# devsync release vX.Y.Z" line and the exe's SHA-256).
+# This script:
 #   1. finds the one draft release for the tag and keeps its ID, so every
 #      later step works on that release even if another draft appears;
-#   2. downloads checksums.txt and devsync.exe and checks the exe against
-#      checksums.txt;
-#   3. signs the exact bytes of checksums.txt with the Ed25519 private key
-#      in the file RELEASE_SIGNING_KEY names (pure Ed25519, 64 raw bytes);
-#   4. verifies that signature with release-ed25519.pub, the public key that
-#      the updater has built in;
-#   5. uploads checksums.txt.sig to the draft, downloads both files again and
-#      verifies what GitHub now serves;
-#   6. publishes the draft: as latest, or as a pre-release (never latest) for
-#      a tag with a suffix such as v1.2.0-rc1.
-# Any error before step 6 stops the script, and the release stays a draft.
+#   2. downloads checksums.txt and devsync.exe, and checks that checksums.txt
+#      is exactly the header for this tag and one devsync.exe entry;
+#   3. builds the tagged commit here, with the same command as release.yml,
+#      and goes on only when this exe, the draft's exe and the entry in
+#      checksums.txt are the same. So the signature is for what the source
+#      of the tag builds to, not for whatever the release workflow uploaded;
+#   4. signs the exact bytes of checksums.txt with the Ed25519 private key
+#      in the file RELEASE_SIGNING_KEY names (pure Ed25519, 64 raw bytes),
+#      and verifies the signature with release-ed25519.pub, the public key
+#      that the updater has built in;
+#   5. uploads checksums.txt.sig to the draft;
+#   6. reads the draft again right before publishing: still a draft, the
+#      same tag, exactly the three files, each the one checked above;
+#   7. publishes the draft, as latest or, for a tag with a suffix such as
+#      v1.2.0-rc1, as a pre-release (never latest), and checks the published
+#      files once more.
+# Any error before step 7 stops the script, and the release stays a draft.
+# Someone with write access could still change the draft between steps 6
+# and 7. Such a release would be published, but devsync does not install it:
+# the updater checks the signature and the tag itself.
+#
 # Immutable releases are on: a published release takes no new file, so the
 # signature has to go on while the release is a draft.
 #
-# Needs gh (logged in, with write access to the repository), OpenSSL 3 or
-# later, sha256sum and cmp. Runs in Git Bash on Windows and on Linux.
-# GH_REPO selects another repository (for a test); the default is
-# jeffdafoe/devsync.
+# Needs gh (logged in, with write access to the repository), git, go 1.21 or
+# later (GOTOOLCHAIN gets the version that go.mod names), OpenSSL 3 or later,
+# sha256sum and cmp. Runs in Git Bash on Windows and on Linux. GH_REPO
+# selects another repository (for a test); the default is jeffdafoe/devsync.
 #
 # Only openssl reads the private key. The script never prints, copies or
 # uploads it.
@@ -52,12 +63,15 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PUB="$ROOT/release-ed25519.pub"
 [ -f "$PUB" ] || die "no public key at $PUB"
 
-for tool in gh openssl sha256sum cmp; do
+for tool in gh git go openssl sha256sum cmp; do
     command -v "$tool" > /dev/null || die "$tool is not on PATH"
 done
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+
+# The three files of a signed release. The checked copies stay in $WORK.
+FILES=(checksums.txt checksums.txt.sig devsync.exe)
 
 # asset_id NAME prints the ID of the asset NAME of release ID, or nothing.
 asset_id() {
@@ -83,6 +97,29 @@ verify() {
         die "the signature does not verify with $PUB"
 }
 
+sha256() {
+    local line
+    line="$(sha256sum "$1")" || die "cannot hash $1"
+    echo "${line:0:64}"
+}
+
+# compare_with_release DIR checks that release ID is still a draft for TAG
+# with exactly the three files, downloads them into DIR and compares each
+# with the copy checked in $WORK.
+compare_with_release() {
+    local want_draft="$1" dir="$2" state f
+    state="$(gh api "repos/$REPO/releases/$ID" \
+        --jq '"\(.draft) \(.tag_name) \([.assets[].name] | sort | join(","))"')" ||
+        die "cannot read release $ID"
+    [ "$state" = "$want_draft $TAG checksums.txt,checksums.txt.sig,devsync.exe" ] ||
+        die "release $ID changed: draft, tag and files are now \"$state\""
+    mkdir "$dir"
+    for f in "${FILES[@]}"; do
+        download "$f" "$dir/$f"
+        cmp -s "$WORK/$f" "$dir/$f" || die "$f on release $ID is not the one checked"
+    done
+}
+
 # 1. The draft. GET /releases/tags/TAG never returns a draft, so the list is
 # searched. Each line is "<id> <draft>".
 echo "Looking for the draft release $TAG in $REPO"
@@ -100,20 +137,51 @@ count="$(printf '%s' "$drafts" | grep -c . || true)"
 ID="$drafts"
 echo "Draft release ID $ID"
 
-# 2. The files, and the exe against checksums.txt.
+# 2. The files, and the exact shape of checksums.txt: the header line, one
+# entry, LF line ends, nothing else.
 download checksums.txt "$WORK/checksums.txt"
 download devsync.exe "$WORK/devsync.exe"
 echo "checksums.txt:"
 cat "$WORK/checksums.txt"
-(cd "$WORK" && sha256sum --strict -c checksums.txt) ||
-    die "devsync.exe does not match checksums.txt"
+mapfile -t lines < "$WORK/checksums.txt"
+[ "${#lines[@]}" -eq 2 ] || die "checksums.txt has ${#lines[@]} lines, not 2"
+[ "${lines[0]}" = "# devsync release $TAG" ] ||
+    die "the first line of checksums.txt is not \"# devsync release $TAG\""
+[[ "${lines[1]}" =~ ^([0-9a-f]{64})\ [\ *]devsync\.exe$ ]] ||
+    die "the second line of checksums.txt is not one devsync.exe entry"
+listed="${BASH_REMATCH[1]}"
+printf '%s\n' "${lines[@]}" > "$WORK/checksums.expected"
+cmp -s "$WORK/checksums.txt" "$WORK/checksums.expected" ||
+    die "checksums.txt has other bytes than its two lines (CR or a missing last line end)"
+[ "$(sha256 "$WORK/devsync.exe")" = "$listed" ] ||
+    die "the draft's devsync.exe is not the one checksums.txt lists"
 
-# 3. Sign.
+# 3. Build the tag here. Keep this the same as the Build step of release.yml.
+# The environment is set so that nothing from the signer's own Go settings
+# changes the exe. -c core.autocrlf=false: .gitattributes already keeps the
+# embedded files LF.
+echo "Building $TAG here to compare"
+git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$TAG" \
+    -c core.autocrlf=false "https://github.com/$REPO.git" "$WORK/src" ||
+    die "cannot clone $TAG"
+toolchain="$(sed -n -E 's/^toolchain (go[0-9]+\.[0-9]+(\.[0-9]+)?)$/\1/p' "$WORK/src/go.mod")"
+if [ -z "$toolchain" ]; then
+    toolchain="$(sed -n -E 's/^go ([0-9]+\.[0-9]+(\.[0-9]+)?)$/go\1/p' "$WORK/src/go.mod")"
+fi
+[ -n "$toolchain" ] || die "cannot read the Go version from go.mod"
+(cd "$WORK/src" &&
+    GOTOOLCHAIN="$toolchain" GOFLAGS= GOEXPERIMENT= CGO_ENABLED=0 GOOS=windows GOARCH=amd64 GOAMD64=v1 \
+        go build -trimpath -ldflags "-H windowsgui -X main.Version=${TAG#v}" -o "$WORK/built.exe") ||
+    die "cannot build $TAG"
+built="$(sha256 "$WORK/built.exe")"
+[ "$built" = "$listed" ] ||
+    die "the exe built here from $TAG ($built, $toolchain) is not the release's ($listed)"
+echo "The exe built here from $TAG is the release's exe ($toolchain)."
+
+# 4. Sign, and check the signature before it goes anywhere: a key that does
+# not match the updater's public key would make a release nobody can install.
 openssl pkeyutl -sign -inkey "$KEY" -rawin -in "$WORK/checksums.txt" -out "$WORK/checksums.txt.sig" ||
     die "signing failed"
-
-# 4. Check the signature before it goes anywhere: a key that does not match
-# the updater's public key would make a release that nobody can install.
 verify "$WORK/checksums.txt" "$WORK/checksums.txt.sig"
 echo "The signature verifies with $(basename "$PUB")."
 
@@ -132,24 +200,25 @@ gh api -X POST "${upload_url%%\{*}?name=checksums.txt.sig" \
     --input "$WORK/checksums.txt.sig" --jq .name > /dev/null ||
     die "cannot upload checksums.txt.sig"
 
-# What GitHub serves now must be the bytes that were signed and checked.
-mkdir "$WORK/served"
-download checksums.txt "$WORK/served/checksums.txt"
-download checksums.txt.sig "$WORK/served/checksums.txt.sig"
-cmp -s "$WORK/checksums.txt" "$WORK/served/checksums.txt" ||
-    die "checksums.txt on the draft changed during signing"
-cmp -s "$WORK/checksums.txt.sig" "$WORK/served/checksums.txt.sig" ||
-    die "the uploaded checksums.txt.sig differs from the signed one"
-verify "$WORK/served/checksums.txt" "$WORK/served/checksums.txt.sig"
-echo "The draft has checksums.txt.sig, and it verifies."
+# 6. The draft as it is now, right before publishing.
+compare_with_release true "$WORK/before"
+echo "The draft has the three checked files."
 
-# 6. Publish. -F sends true and false as JSON booleans.
+# 7. Publish. -F sends true and false as JSON booleans.
 case "$TAG" in
     *-*) gh api -X PATCH "repos/$REPO/releases/$ID" -F draft=false -F prerelease=true \
         -f make_latest=false > /dev/null || die "cannot publish release $ID" ;;
     *) gh api -X PATCH "repos/$REPO/releases/$ID" -F draft=false -F prerelease=false \
         -f make_latest=true > /dev/null || die "cannot publish release $ID" ;;
 esac
-state="$(gh api "repos/$REPO/releases/$ID" --jq '"\(.draft) \(.html_url)"')"
-[ "${state%% *}" = false ] || die "release $ID is still a draft after the publish call"
-echo "Published $TAG: ${state#* }"
+
+# The release is public from here on, and immutable. A difference now cannot
+# be fixed in this release; devsync refuses it if the signature or tag does
+# not match, and the next release replaces it.
+die() {
+    echo "sign-release: $*" >&2
+    echo "sign-release: $TAG IS PUBLISHED, but this check failed. Look at the release." >&2
+    exit 1
+}
+compare_with_release false "$WORK/after"
+echo "Published $TAG: https://github.com/$REPO/releases/tag/$TAG"

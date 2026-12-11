@@ -73,12 +73,17 @@ func testSigningKey(t *testing.T) ed25519.PrivateKey {
 	return priv
 }
 
+// releaseSums is checksums.txt as release.yml writes it for exe and tag.
+func releaseSums(tag string, exe []byte) string {
+	return releaseHeaderPrefix + tag + "\n" + checksumLine(exe)
+}
+
 // signedRelease serves a release of exe whose checksums.txt is signed with a
 // throwaway key that the updater trusts.
 func signedRelease(t *testing.T, tag string, exe []byte) *atomic.Int32 {
 	t.Helper()
 	priv := testSigningKey(t)
-	sums := checksumLine(exe)
+	sums := releaseSums(tag, exe)
 	return fakeRelease(t, tag, exe, sums, ed25519.Sign(priv, []byte(sums)))
 }
 
@@ -280,7 +285,7 @@ func TestUpdateNeedsChecksums(t *testing.T) {
 func TestUpdateChecksumMismatchKeepsExe(t *testing.T) {
 	setVersion(t, "1.0.0")
 	priv := testSigningKey(t)
-	sums := checksumLine([]byte("new exe"))
+	sums := releaseSums("v1.1.0", []byte("new exe"))
 	fakeRelease(t, "v1.1.0", []byte("tampered exe"), sums, ed25519.Sign(priv, []byte(sums)))
 	u := testUpdater(t)
 	if err := u.check(); err != nil {
@@ -343,9 +348,9 @@ func TestUpdateUnsignedReleaseBlocked(t *testing.T) {
 // refused before the exe is downloaded, and the running exe stays.
 func TestUpdateBadSignatureKeepsExe(t *testing.T) {
 	newExe := []byte("new exe")
-	sums := checksumLine(newExe)
+	sums := releaseSums("v1.1.0", newExe)
 	evilExe := []byte("evil exe")
-	evilSums := checksumLine(evilExe)
+	evilSums := releaseSums("v1.1.0", evilExe)
 	cases := []struct {
 		name string
 		// release returns the checksums.txt and checksums.txt.sig to serve.
@@ -415,6 +420,41 @@ func TestUpdateBadSignatureKeepsExe(t *testing.T) {
 	}
 }
 
+// A validly signed checksums.txt that does not name exactly this release is
+// refused before the exe is downloaded. The first case is the replay: an
+// older signed release published again under a newer tag.
+func TestUpdateReleaseHeader(t *testing.T) {
+	exe := []byte("old signed exe")
+	entry := checksumLine(exe)
+	cases := []struct{ name, sums string }{
+		{"older release under a newer tag", releaseHeaderPrefix + "v1.0.9\n" + entry},
+		{"no header", entry},
+		{"header twice", releaseHeaderPrefix + "v1.1.0\n" + releaseHeaderPrefix + "v1.1.0\n" + entry},
+		{"two tags", releaseHeaderPrefix + "v1.1.0\n" + releaseHeaderPrefix + "v1.0.9\n" + entry},
+		{"another project", "# llm-memory-api release v1.1.0\n" + entry},
+		{"tag without v", releaseHeaderPrefix + "1.1.0\n" + entry},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			setVersion(t, "1.0.0")
+			priv := testSigningKey(t)
+			exeDownloads := fakeRelease(t, "v1.1.0", exe, c.sums, ed25519.Sign(priv, []byte(c.sums)))
+			u := testUpdater(t)
+			if err := u.check(); err != nil {
+				t.Fatal(err)
+			}
+			err := u.install()
+			if err == nil || !strings.Contains(err.Error(), updateChecksumsAsset) {
+				t.Fatalf("err %v", err)
+			}
+			if n := exeDownloads.Load(); n != 0 {
+				t.Errorf("%d exe downloads", n)
+			}
+			assertExeUnchanged(t, u)
+		})
+	}
+}
+
 // A build whose embedded key does not parse refuses every release instead of
 // panicking.
 func TestUpdateWithoutReleaseKeyRefuses(t *testing.T) {
@@ -440,6 +480,7 @@ func TestParseChecksums(t *testing.T) {
 		ok         bool
 	}{
 		{"plain", good + "  devsync.exe\n", true},
+		{"with header", releaseHeaderPrefix + "v1.2.3\n" + good + " *devsync.exe\n", true},
 		{"binary marker", good + " *devsync.exe\r\n", true},
 		{"same entry twice", good + "  devsync.exe\n" + good + "  devsync.exe\n", true},
 		{"conflict", good + "  devsync.exe\n" + other + "  devsync.exe\n", false},

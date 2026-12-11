@@ -1,0 +1,6 @@
+# go:embed puts these files into devsync.exe byte for byte. LF in every
+# checkout (GitHub's Windows runners check out with core.autocrlf=true)
+# keeps the exe the same wherever it is built, so scripts/sign-release.sh
+# can build it again and compare it with the release.
+ui.html text eol=lf
+release-ed25519.pub text eol=lf
