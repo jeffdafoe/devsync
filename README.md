@@ -139,3 +139,27 @@ folder on the server on the right. It uses the sync connection.
   themselves and the folders above them.
 - A change you make in the local synced folder is a normal change: sync
   sends it to the server.
+
+## Security
+
+These checks watch the code and its dependencies:
+
+- **[Aikido Security](https://www.aikido.dev)** scans the repository through
+  its GitHub connection: the dependencies for known vulnerabilities and
+  malware, the code itself, and committed secrets.
+- **[CodeQL](https://codeql.github.com)** analyzes the Go code and the GitHub
+  Actions workflows, on each pull request, each push to `main` and once a
+  week (`.github/workflows/codeql.yml`).
+- **[govulncheck](https://go.dev/doc/security/vuln/)** runs in CI and again
+  before each release. It reports known vulnerabilities in the pinned Go
+  toolchain and in the Go modules, but only where devsync reaches them. A
+  vulnerability it reports stops the release.
+- **[Socket](https://socket.dev)** checks the dependency changes in each pull
+  request for malicious and risky packages.
+- **[Dependabot](https://docs.github.com/en/code-security/dependabot)** opens
+  updates for the Go modules and the GitHub Actions, which are pinned to
+  commit SHAs. A weekly check (`.github/workflows/stale-pins.yml`) finds the
+  pins Dependabot does not watch, such as the Go toolchain.
+- **Releases:** each release file has a signed build provenance attestation
+  (see [Download](#download)), and the self-update checks the SHA-256 of the
+  new exe before it replaces anything (see [Updates](#updates)).
