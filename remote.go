@@ -31,12 +31,6 @@ type session struct {
 	reason error
 
 	dirs sync.Map // remote folders known to exist on this connection
-
-	// The remote folder with server symlinks resolved, for the delete guard.
-	// rootFor is the RemoteDir that realRoot was resolved from.
-	rootMu   sync.Mutex
-	rootFor  string
-	realRoot string
 }
 
 func dial(cfg *Config) (*session, error) {

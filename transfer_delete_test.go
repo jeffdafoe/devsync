@@ -279,21 +279,97 @@ func TestRemoteDeleteSymlinkedRemoteDir(t *testing.T) {
 }
 
 func TestRemoteDeleteRealPathFailRefuses(t *testing.T) {
-	s := linkSession(t, "/srv/x")
-	a := testApp(t, s)
-	if err := s.sftp.MkdirAll("/srv/x"); err != nil {
-		t.Fatal(err)
+	// The shown folder, then the remote folder, cannot be resolved.
+	for _, fail := range []string{"/srv/x", "/srv"} {
+		s := linkSession(t, fail)
+		a := testApp(t, s)
+		if err := s.sftp.MkdirAll("/srv/x"); err != nil {
+			t.Fatal(err)
+		}
+		w, err := s.sftp.Create("/srv/x/a.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Close()
+		if _, err := a.planDelete(deleteRequest{Remote: true, Dir: "/srv/x", Names: []string{"a.txt"}}); err == nil {
+			t.Fatalf("%s unresolved: delete was planned", fail)
+		}
+		if e := lastLog(a); e.Kind != "warn" || !strings.Contains(e.Text, "cannot resolve "+fail) {
+			t.Fatalf("%s unresolved: log %+v", fail, e)
+		}
 	}
-	w, err := s.sftp.Create("/srv/x/a.txt")
+}
+
+// A Never delete path that is itself a symlink protects what it points at,
+// also when that is reached by another name.
+func TestRemoteDeleteProtectedSymlinkAlias(t *testing.T) {
+	s := linkSession(t, "")
+	a := testApp(t, s)
+	a.cfg.RemoteDir = "/srv/main"
+	a.cfg.DeleteProtect = []string{"storage/"}
+	for _, d := range []string{"/srv/main/shared", "/srv/main/public"} {
+		if err := s.sftp.MkdirAll(d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := s.sftp.Create("/srv/main/shared/photo.jpg")
 	if err != nil {
 		t.Fatal(err)
 	}
 	w.Close()
-	if _, err := a.planDelete(deleteRequest{Remote: true, Dir: "/srv/x", Names: []string{"a.txt"}}); err == nil {
-		t.Fatal("delete was planned without a resolved path")
+	for _, link := range []string{"/srv/main/storage", "/srv/main/public/storage"} {
+		if err := s.sftp.Symlink("/srv/main/shared", link); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if e := lastLog(a); e.Kind != "warn" || !strings.Contains(e.Text, "cannot resolve") {
-		t.Fatalf("log: %+v", e)
+	for _, req := range []deleteRequest{
+		{Remote: true, Dir: "/srv/main/public/storage", Names: []string{"photo.jpg"}},
+		{Remote: true, Dir: "/srv/main/shared", Names: []string{"photo.jpg"}},
+		{Remote: true, Dir: "/srv/main", Names: []string{"shared"}},
+	} {
+		if _, err := a.planDelete(req); err == nil || !strings.Contains(err.Error(), "Never delete path storage/") {
+			t.Errorf("%s %v: err %v", req.Dir, req.Names, err)
+		}
+	}
+	// The second link is not a Never delete path: it is only unlinked.
+	if _, err := a.planDelete(deleteRequest{Remote: true, Dir: "/srv/main/public", Names: []string{"storage"}}); err != nil {
+		t.Errorf("delete of the unprotected link: %v", err)
+	}
+}
+
+// The remote folder is resolved for every plan, so a deployment symlink
+// pointed at a new release is seen.
+func TestRemoteDeleteRepointedRemoteDir(t *testing.T) {
+	s := linkSession(t, "")
+	a := testApp(t, s)
+	a.cfg.RemoteDir = "/srv/main"
+	a.cfg.DeleteProtect = []string{"lib/"}
+	for _, d := range []string{"/data/r1/tmp", "/data/r2/lib", "/srv"} {
+		if err := s.sftp.MkdirAll(d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{"/data/r1/tmp/a.txt", "/data/r2/lib/core.php"} {
+		w, err := s.sftp.Create(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Close()
+	}
+	if err := s.sftp.Symlink("/data/r1", "/srv/main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.planDelete(deleteRequest{Remote: true, Dir: "/data/r1/tmp", Names: []string{"a.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.sftp.Remove("/srv/main"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.sftp.Symlink("/data/r2", "/srv/main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.planDelete(deleteRequest{Remote: true, Dir: "/data/r2/lib", Names: []string{"core.php"}}); err == nil {
+		t.Fatal("protected file in the new release was planned")
 	}
 }
 
