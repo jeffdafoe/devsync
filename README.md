@@ -98,6 +98,13 @@ opens Settings at start and shows the problem.
   that holds the target. devsync does not upload these files, because the
   upload would overwrite the target on the server. It creates a symlink on the
   server only when the server does not have it. Each behavior has a setting.
+  When devsync creates a symlink, the target path must be inside the remote
+  folder. To allow a server folder outside it, add its full path under
+  "Allowed symlink targets"; a refused symlink shows a warning with the path
+  it would point at. The check is made only when devsync creates a link. It
+  trusts symlinks that are already on the server, also those an older devsync
+  created: devsync does not check or repair them, and uploads still write
+  through them.
 - **Lost connection:** a keepalive detects a dead server within 15 s. Changes
   made while the server is down upload after the reconnect. One outage shows
   one warning dialog.
@@ -139,3 +146,31 @@ folder on the server on the right. It uses the sync connection.
   themselves and the folders above them.
 - A change you make in the local synced folder is a normal change: sync
   sends it to the server.
+
+## Security
+
+These checks watch the code and its dependencies:
+
+- **[Aikido Security](https://www.aikido.dev)** scans the repository
+  through its GitHub connection.
+- **[CodeQL](https://codeql.github.com)** analyzes the Go code and the GitHub
+  Actions workflows, on pull requests to `main`, each push to `main` and
+  once a week (`.github/workflows/codeql.yml`).
+- **[govulncheck](https://go.dev/doc/security/vuln/)** checks the Go standard
+  library and the module dependencies for known vulnerabilities, and fails
+  when devsync reaches one. It runs in CI, and the release workflow runs it
+  again and does not publish if it fails.
+- **[Socket](https://socket.dev)**'s GitHub app flags malicious and risky
+  packages in the dependency changes of a pull request.
+- **[Dependabot](https://docs.github.com/en/code-security/dependabot)** opens
+  updates for the Go modules and the GitHub Actions, which are pinned to
+  commit SHAs. A weekly workflow (`.github/workflows/stale-pins.yml`) also
+  checks the Go toolchain version, Go modules whose next major version exists,
+  Dependabot pull requests that wait for a person, and changes on `main` that
+  no release carries yet.
+- **Release attestation:** each file listed in a release's `checksums.txt`
+  (the exe) has a signed build provenance attestation (see
+  [Download](#download)).
+- **Self-update:** devsync compares the SHA-256 of the downloaded exe with the
+  release's `checksums.txt`, and replaces nothing on a mismatch (see
+  [Updates](#updates)). This checks the download, not its attestation.

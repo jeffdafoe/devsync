@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -196,8 +197,14 @@ type fileProblem string
 func (e fileProblem) Error() string { return string(e) }
 
 // ensureSymlink creates remote as a symlink to target when nothing is there.
-// An existing symlink is left as it is, whatever its target.
-func (s *session) ensureSymlink(remote, target string) (bool, error) {
+// An existing symlink is left as it is, whatever its target: someone with
+// server access made it, or devsync made it earlier.
+//
+// A new link must point inside remoteDir or under one of allowed (see
+// checkSymlinkTarget). The target comes from repo content, and upload writes
+// through server symlinks on purpose, so an unchecked link would let a commit
+// write to any file the server user can write.
+func (s *session) ensureSymlink(remote, target, remoteDir string, allowed []string) (bool, error) {
 	fi, err := s.sftp.Lstat(remote)
 	if err == nil {
 		if fi.Mode()&os.ModeSymlink == 0 {
@@ -211,10 +218,156 @@ func (s *session) ensureSymlink(remote, target string) (bool, error) {
 	if err := s.ensureDir(path.Dir(remote)); err != nil {
 		return false, err
 	}
+	if err := s.checkSymlinkTarget(remote, target, remoteDir, allowed); err != nil {
+		return false, err
+	}
 	if err := s.sftp.Symlink(target, remote); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// symlinkRefused is the reason a git symlink was not created on the server.
+type symlinkRefused string
+
+func (e symlinkRefused) Error() string { return string(e) }
+
+// checkSymlinkTarget decides whether a new link at remote may point at target.
+// It works out where the server will resolve the target, and accepts it when
+// that is inside remoteDir or under an allowed path.
+//
+// This is a check of the target path when devsync creates the link. Names in
+// the target that are already symlinks on the server are trusted, not
+// followed: a link devsync made passed this check, and a link someone made on
+// the server (or an older devsync made) is theirs to point anywhere, as with
+// upload, which writes through such links anyway.
+//
+// Cleaning the path text alone is not enough, because the server resolves
+// ".." after following symlinks, not before. Two in-tree links show it: with
+// y -> . at the top of remoteDir, x -> y/.. cleans to remoteDir, but the server
+// resolves it to the folder above remoteDir. So:
+//
+//   - A ".." after a name in the target is refused. Only leading ".." parts
+//     (../../lib) are accepted.
+//   - A leading ".." is refused when a folder between remoteDir and the link
+//     is a symlink on the server. git can turn an old link d -> . into a
+//     folder d, the server keeps the link, and d/x -> .. then reaches the
+//     folder above remoteDir. Lstat finds this on any server; REALPATH would
+//     depend on the server following links.
+//   - A leading ".." that climbs above remoteDir is refused when a part of
+//     the server's real path of remoteDir is still a symlink, which means
+//     the server's REALPATH did not follow links.
+//   - With those rules every ".." climbs a real folder, so the result is
+//     the server's real path of remoteDir joined with the link's folder and
+//     the target. It is compared with remoteDir as configured and with that
+//     real path, so a remoteDir that is a symlink (for example a "current"
+//     release link) accepts targets written either way.
+func (s *session) checkSymlinkTarget(remote, target, remoteDir string, allowed []string) error {
+	if dotDotAfterName(target) {
+		return symlinkRefused("the target has .. after a folder name")
+	}
+	realRoot, err := s.sftp.RealPath(remoteDir)
+	if err != nil {
+		return err
+	}
+	resolved := path.Clean(target)
+	if !path.IsAbs(target) {
+		dir := strings.TrimPrefix(path.Dir(remote), remoteDir)
+		if resolved == ".." || strings.HasPrefix(resolved, "../") {
+			linked, err := s.linkedFolder(remoteDir, dir)
+			if err != nil {
+				return err
+			}
+			if linked != "" {
+				return symlinkRefused("the target starts with .. and the folder " + linked + " is a symlink on the server")
+			}
+			// A climb above remoteDir starts from realRoot's parent, so
+			// realRoot must be the physical path. A server whose REALPATH
+			// only cleans the text returns remoteDir unchanged even when it
+			// or a folder above it is a symlink; then the allow-list would
+			// judge a folder the server does not use.
+			if leadingDotDots(resolved) > strings.Count(dir, "/") {
+				linked, err := s.linkedFolder("/", realRoot)
+				if err != nil {
+					return err
+				}
+				if linked != "" {
+					return symlinkRefused("the target climbs above the remote folder, and the server did not resolve the symlink " + linked)
+				}
+			}
+		}
+		resolved = path.Join(realRoot, dir, target)
+	}
+	if underPath(resolved, remoteDir) || underPath(resolved, realRoot) {
+		return nil
+	}
+	for _, a := range allowed {
+		if underPath(resolved, a) {
+			return nil
+		}
+	}
+	return symlinkRefused("it resolves to " + resolved + ", outside the remote folder and the allowed symlink targets")
+}
+
+// linkedFolder returns the first folder of dir (relative to remoteDir, with a
+// leading slash, or empty) that is a symlink on the server, or "" when all of
+// them are plain folders. remoteDir itself is not checked. With remoteDir "/"
+// it checks every part of an absolute path.
+func (s *session) linkedFolder(remoteDir, dir string) (string, error) {
+	p := remoteDir
+	for _, part := range strings.Split(strings.Trim(dir, "/"), "/") {
+		if part == "" {
+			continue
+		}
+		p = path.Join(p, part)
+		fi, err := s.sftp.Lstat(p)
+		if err != nil {
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return p, nil
+		}
+	}
+	return "", nil
+}
+
+// leadingDotDots counts the ".." parts at the start of a clean relative path.
+func leadingDotDots(p string) int {
+	n := 0
+	for _, part := range strings.Split(p, "/") {
+		if part != ".." {
+			break
+		}
+		n++
+	}
+	return n
+}
+
+// dotDotAfterName reports whether a ".." part follows a name part, as in
+// a/../b. Leading ".." parts and "." parts are fine.
+func dotDotAfterName(target string) bool {
+	named := false
+	for _, part := range strings.Split(target, "/") {
+		switch part {
+		case "", ".":
+		case "..":
+			if named {
+				return true
+			}
+		default:
+			named = true
+		}
+	}
+	return false
+}
+
+// underPath reports whether p is root or inside it. Both are clean absolute
+// paths. The match is on whole path parts, so /srv/www2 is not under /srv/www.
+func underPath(p, root string) bool {
+	if root == "/" {
+		return true
+	}
+	return p == root || strings.HasPrefix(p, root+"/")
 }
 
 // execMode returns mode with x added wherever r is set (644 -> 755,
