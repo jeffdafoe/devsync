@@ -154,7 +154,7 @@ func TestRecycle(t *testing.T) {
 }
 
 // linkLister adds symlink resolution to RealPath on the in-memory server,
-// which otherwise returns the path as given. OpenSSH resolves symlinks there,
+// which otherwise returns the path as given, existing or not. OpenSSH resolves symlinks there,
 // and the delete guard depends on it. RealPath of fail is an error.
 type linkLister struct {
 	memLister
@@ -189,6 +189,10 @@ func (l linkLister) RealPath(p string) (string, error) {
 		}
 		parts = append(strings.Split(strings.Trim(target, "/"), "/"), parts...)
 		out = "/"
+	}
+	// Like OpenSSH, a path that is not there is an error.
+	if _, err := l.Lstat(sftp.NewRequest("Lstat", out)); err != nil {
+		return "", err
 	}
 	return out, nil
 }
@@ -331,6 +335,30 @@ func TestRemoteDeleteProtectedSymlinkAlias(t *testing.T) {
 			t.Errorf("%s %v: err %v", req.Dir, req.Names, err)
 		}
 	}
+	// Never delete ignores case: a rule written "STORAGE" still finds the
+	// link named "storage" on the server and protects its target.
+	a.cfg.DeleteProtect = []string{"STORAGE"}
+	if _, err := a.planDelete(deleteRequest{Remote: true, Dir: "/srv/main/shared", Names: []string{"photo.jpg"}}); err == nil || !strings.Contains(err.Error(), "Never delete path STORAGE/") {
+		t.Errorf("rule in other case: err %v", err)
+	}
+	// Both spellings can exist on a case-sensitive server; each is protected.
+	if err := s.sftp.MkdirAll("/srv/main/other"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.sftp.Symlink("/srv/main/other", "/srv/main/Storage"); err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.DeleteProtect = []string{"storage/"}
+	if _, err := a.planDelete(deleteRequest{Remote: true, Dir: "/srv/main", Names: []string{"other"}}); err == nil || !strings.Contains(err.Error(), "Never delete path storage/") {
+		t.Errorf("second spelling: err %v", err)
+	}
+	// A rule for a path that is not on the server, or for a symlink that
+	// points at nothing, does not stop other deletes.
+	if err := s.sftp.Symlink("/nowhere", "/srv/main/dangling"); err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.DeleteProtect = []string{"storage/", "missing/deeper", "dangling"}
+
 	// The second link is not a Never delete path: it is only unlinked.
 	if _, err := a.planDelete(deleteRequest{Remote: true, Dir: "/srv/main/public", Names: []string{"storage"}}); err != nil {
 		t.Errorf("delete of the unprotected link: %v", err)

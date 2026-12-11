@@ -104,18 +104,76 @@ func (a *App) resolveForDelete(s *session, dir string) (realGuard, error) {
 		if p == "" {
 			continue
 		}
-		real, err := realPath(s, path.Join(g.root, p))
-		// A path that is not on the server cannot be reached by another name;
-		// the check on the typed path still covers it.
+		reals, err := protectedTargets(s, g.root, path.Clean(p))
+		if err != nil {
+			return g, err
+		}
+		for _, real := range reals {
+			g.protect = append(g.protect, realProtect{name: p, real: real})
+		}
+	}
+	return g, nil
+}
+
+// protectedTargets returns where the server entries that the Never delete
+// path p names are on the server. Never delete ignores case, so each part of p
+// is matched against the folder's entries without case, and every match
+// counts: a case-sensitive server can hold both "Storage" and "storage". A
+// path that is not on the server is skipped: it cannot be reached by another
+// name, and the check on the typed path still covers it.
+func protectedTargets(s *session, root, p string) ([]string, error) {
+	parts := strings.Split(p, "/")
+	found := []string{root}
+	for i, part := range parts {
+		last := i == len(parts)-1
+		var next []string
+		for _, dir := range found {
+			entries, err := s.sftp.ReadDir(dir)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("cannot list %s on the server: %w", dir, err)
+			}
+			for _, e := range entries {
+				if !strings.EqualFold(e.Name(), part) {
+					continue
+				}
+				full := path.Join(dir, e.Name())
+				// Only folders, or symlinks to folders, lead on to the next part.
+				if !last && !e.IsDir() {
+					if e.Mode()&os.ModeSymlink == 0 {
+						continue
+					}
+					fi, err := s.sftp.Stat(full)
+					if errors.Is(err, os.ErrNotExist) {
+						continue
+					}
+					if err != nil {
+						return nil, fmt.Errorf("cannot check %s on the server: %w", full, err)
+					}
+					if !fi.IsDir() {
+						continue
+					}
+				}
+				next = append(next, full)
+			}
+		}
+		found = next
+	}
+	var reals []string
+	for _, f := range found {
+		real, err := realPath(s, f)
+		// A symlink that points at nothing protects nothing more.
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return g, err
+			return nil, err
 		}
-		g.protect = append(g.protect, realProtect{name: p, real: real})
+		reals = append(reals, real)
 	}
-	return g, nil
+	return reals, nil
 }
 
 func realPath(s *session, p string) (string, error) {
