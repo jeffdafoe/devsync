@@ -144,22 +144,26 @@ folder on the server on the right. It uses the sync connection.
 
 These checks watch the code and its dependencies:
 
-- **[Aikido Security](https://www.aikido.dev)** scans the repository through
-  its GitHub connection: the dependencies for known vulnerabilities and
-  malware, the code itself, and committed secrets.
+- **[Aikido Security](https://www.aikido.dev)** is connected to the
+  repository through GitHub and scans the code and its dependencies.
 - **[CodeQL](https://codeql.github.com)** analyzes the Go code and the GitHub
   Actions workflows, on each pull request, each push to `main` and once a
   week (`.github/workflows/codeql.yml`).
-- **[govulncheck](https://go.dev/doc/security/vuln/)** runs in CI and again
-  before each release. It reports known vulnerabilities in the pinned Go
-  toolchain and in the Go modules, but only where devsync reaches them. A
-  vulnerability it reports stops the release.
-- **[Socket](https://socket.dev)** checks the dependency changes in each pull
-  request for malicious and risky packages.
+- **[govulncheck](https://go.dev/doc/security/vuln/)** checks the Go standard
+  library and the module dependencies for known vulnerabilities, and fails
+  when devsync reaches one. It runs in CI, and the release workflow runs it
+  again and does not publish if it fails.
+- **[Socket](https://socket.dev)**'s GitHub app flags malicious and risky
+  packages in the dependency changes of a pull request.
 - **[Dependabot](https://docs.github.com/en/code-security/dependabot)** opens
   updates for the Go modules and the GitHub Actions, which are pinned to
-  commit SHAs. A weekly check (`.github/workflows/stale-pins.yml`) finds the
-  pins Dependabot does not watch, such as the Go toolchain.
-- **Releases:** each release file has a signed build provenance attestation
-  (see [Download](#download)), and the self-update checks the SHA-256 of the
-  new exe before it replaces anything (see [Updates](#updates)).
+  commit SHAs. A weekly workflow (`.github/workflows/stale-pins.yml`) also
+  checks the Go toolchain version, Go modules with a newer major version,
+  Dependabot pull requests that wait for a person, and changes on `main` that
+  no release carries yet.
+- **Release attestation:** each file listed in a release's `checksums.txt`
+  (the exe) has a signed build provenance attestation (see
+  [Download](#download)).
+- **Self-update:** devsync compares the SHA-256 of the downloaded exe with the
+  release's `checksums.txt`, and replaces nothing on a mismatch (see
+  [Updates](#updates)). This checks the download, not its attestation.
