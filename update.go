@@ -113,9 +113,9 @@ func (u *updater) check() error {
 	}
 	// Only a strictly newer version is offered: an older or equal "latest"
 	// (a release made by mistake, or one made to roll users back to a version
-	// with a known hole) is never installed. Release tags are always "v*"
-	// (release.yml and the "release tags" ruleset), so a tag without the "v"
-	// did not come from the release workflow and is refused too.
+	// with a known hole) is never installed. Release tags are "vX.Y.Z", so a
+	// tag in any other format is refused too. The format says nothing about
+	// who made the release; that is up to the release workflow and rulesets.
 	latest, ok := strings.CutPrefix(rel.TagName, "v")
 	if !ok {
 		return fmt.Errorf("latest release tag %q does not start with v", rel.TagName)

@@ -71,18 +71,23 @@ jobs:
                   fetch-depth: 0
                   persist-credentials: false
 
-            # Only a commit that is on main ships. main takes changes only
-            # through reviewed pull requests with CI, and cannot be rewritten
-            # (the "main" ruleset), so this refuses a v* tag on a side branch
-            # or a stray commit. It is a second line of defense: a pushed tag
-            # runs this file as it is at the tagged commit, so a commit from
-            # before this step skips it. Restricting who can create v* tags is
-            # the control.
+            # Only a commit that was main's tip ships. main takes changes only
+            # through pull requests with CI and cannot be rewritten (the
+            # "main" ruleset), so every tip it had is on its first-parent
+            # line. That refuses a v* tag on a side branch, and also a commit
+            # that main only reaches through a merge. It is a second line of
+            # defense: a pushed tag runs this file as it is at the tagged
+            # commit, so a commit from before this step skips it. Restricting
+            # who can create v* tags is the control.
+            #
+            # grep without -q reads all of its input: with -q it can exit
+            # early, git then fails on a closed pipe, and pipefail (on in
+            # Actions' bash) turns a match into a failure.
             - name: Refuse a tag that is not on main
               if: steps.existing.outputs.published != 'true'
               run: |
                   commit=$(git rev-parse "refs/tags/$TAG^{commit}")
-                  if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+                  if ! git rev-list --first-parent refs/remotes/origin/main | grep -x -F "$commit" > /dev/null; then
                       echo "::error::$TAG is on commit $commit, which is not on main. No release."
                       exit 1
                   fi

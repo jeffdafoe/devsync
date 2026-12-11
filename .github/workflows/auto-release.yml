@@ -63,10 +63,11 @@ jobs:
               # The "release tags" ruleset stops anyone from deleting or moving
               # a v* tag, so a tag on the wrong commit could never be taken
               # back. The conditions above already mean SHA was pushed to main;
-              # this checks it against main as checked out here, before the
-              # tag exists. release.yml checks again.
+              # this checks, before the tag exists, that SHA is on main's
+              # first-parent line (a commit that was main's tip), the same
+              # check as release.yml. grep has no -q: see release.yml.
               run: |
-                  if ! git merge-base --is-ancestor "$SHA" refs/remotes/origin/main; then
+                  if ! git rev-list --first-parent refs/remotes/origin/main | grep -x -F "$SHA" > /dev/null; then
                       echo "::error::$SHA is not on main. No tag."
                       exit 1
                   fi

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -169,40 +170,47 @@ func TestUpdateRefusesNotNewerWithoutDownload(t *testing.T) {
 		{"1.1.0", "vbanana", false},
 	}
 	for _, c := range cases {
-		setVersion(t, c.running)
-		downloads := 0
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/repos/"+updateRepo+"/releases/latest" {
-				downloads++
-				http.NotFound(w, r)
-				return
+		t.Run(c.running+" to "+c.tag, func(t *testing.T) {
+			setVersion(t, c.running)
+			// The server handles each request on its own goroutine, so the
+			// counter is atomic.
+			var downloads atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/repos/"+updateRepo+"/releases/latest" {
+					downloads.Add(1)
+					http.NotFound(w, r)
+					return
+				}
+				json.NewEncoder(w).Encode(githubRelease{TagName: c.tag, Assets: []githubAsset{
+					{Name: updateExeAsset, BrowserDownloadURL: "http://" + r.Host + "/dl/devsync.exe"},
+					{Name: updateChecksumsAsset, BrowserDownloadURL: "http://" + r.Host + "/dl/checksums.txt"},
+				}})
+			}))
+			oldBase := updateAPIBase
+			updateAPIBase = srv.URL
+			t.Cleanup(func() {
+				updateAPIBase = oldBase
+				srv.Close()
+			})
+
+			u := testUpdater(t)
+			err := u.check()
+			if (err != nil) != c.wantErr {
+				t.Errorf("check err %v", err)
 			}
-			json.NewEncoder(w).Encode(githubRelease{TagName: c.tag, Assets: []githubAsset{
-				{Name: updateExeAsset, BrowserDownloadURL: "http://" + r.Host + "/dl/devsync.exe"},
-				{Name: updateChecksumsAsset, BrowserDownloadURL: "http://" + r.Host + "/dl/checksums.txt"},
-			}})
-		}))
-		oldBase := updateAPIBase
-		updateAPIBase = srv.URL
-		u := testUpdater(t)
-		err := u.check()
-		if (err != nil) != c.wantErr {
-			t.Errorf("running %s, tag %s: check err %v", c.running, c.tag, err)
-		}
-		if got := u.snapshot().Available; got != "" {
-			t.Errorf("running %s, tag %s: offered %q", c.running, c.tag, got)
-		}
-		if err := u.install(); err == nil {
-			t.Errorf("running %s, tag %s: install ran", c.running, c.tag)
-		}
-		if downloads != 0 {
-			t.Errorf("running %s, tag %s: %d downloads", c.running, c.tag, downloads)
-		}
-		if got := readFile(t, u.exe); got != "old exe" {
-			t.Errorf("running %s, tag %s: exe holds %q", c.running, c.tag, got)
-		}
-		updateAPIBase = oldBase
-		srv.Close()
+			if got := u.snapshot().Available; got != "" {
+				t.Errorf("offered %q", got)
+			}
+			if err := u.install(); err == nil {
+				t.Error("install ran")
+			}
+			if n := downloads.Load(); n != 0 {
+				t.Errorf("%d downloads", n)
+			}
+			if got := readFile(t, u.exe); got != "old exe" {
+				t.Errorf("exe holds %q", got)
+			}
+		})
 	}
 }
 
