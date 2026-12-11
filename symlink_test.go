@@ -169,6 +169,9 @@ func TestSymlinkFromLinkedFolderRefused(t *testing.T) {
 // accepts targets written with either path.
 func TestSymlinkRemoteDirIsLink(t *testing.T) {
 	s := symlinkSession(t, map[string]string{"/srv": "/data/release5"})
+	if err := s.sftp.MkdirAll("/data/release5"); err != nil {
+		t.Fatal(err)
+	}
 	a := testApp(t, s)
 	gitLink(t, a, s, "a/up", "../lib")
 	wantLink(t, s, "/srv/a/up", "../lib")
@@ -176,6 +179,59 @@ func TestSymlinkRemoteDirIsLink(t *testing.T) {
 	wantLink(t, s, "/srv/abs", "/srv/lib")
 	gitLink(t, a, s, "a/out", "../../release4")
 	wantRefused(t, a, s, "/srv/a/out")
+}
+
+// A server whose REALPATH only cleans the text leaves a symlinked remote
+// folder, or a symlinked folder above it, unresolved. A climb above the
+// remote folder would then start from the wrong parent, and an allow-list
+// entry for the text path would approve a folder the server does not use.
+func TestSymlinkAboveUnresolvedRootRefused(t *testing.T) {
+	cases := []struct {
+		name      string
+		link      string // server symlink to /data/releases/5
+		remoteDir string
+		physical  string // where remoteDir really is
+		stored    string // where the test server keeps remoteDir/shared
+		// The test server cannot create a file below a symlinked folder
+		// above remoteDir, so that case checks only the refusal.
+		create bool
+	}{
+		{"remote folder", "/www/current", "/www/current", "/data/releases/5", "/data/releases/5/shared", true},
+		{"folder above", "/www", "/www/site", "/data/releases/5/site", "/data/releases/5/site/shared", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			setup := func(real map[string]string) (*App, *session) {
+				s := symlinkSession(t, real)
+				for _, dir := range []string{"/data/releases/5", path.Dir(c.link)} {
+					if err := s.sftp.MkdirAll(dir); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := s.sftp.Symlink("/data/releases/5", c.link); err != nil {
+					t.Fatal(err)
+				}
+				a := testApp(t, s)
+				a.cfg.RemoteDir = c.remoteDir
+				return a, s
+			}
+
+			// Text-only REALPATH: the entry matches only the text path.
+			a, s := setup(nil)
+			a.cfg.SymlinkAllowedTargets = []string{path.Join(path.Dir(c.remoteDir), "shared")}
+			gitLink(t, a, s, "shared", "../shared")
+			wantRefused(t, a, s, c.stored)
+
+			if !c.create {
+				return
+			}
+			// A REALPATH that follows links gives the physical parent.
+			a, s = setup(map[string]string{c.remoteDir: c.physical})
+			a.cfg.SymlinkAllowedTargets = []string{path.Join(path.Dir(c.physical), "shared")}
+			gitLink(t, a, s, "shared", "../shared")
+			wantLink(t, s, c.stored, "../shared")
+		})
+	}
 }
 
 // An existing server symlink is left as it is, whatever its target.

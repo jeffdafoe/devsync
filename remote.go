@@ -254,7 +254,10 @@ func (e symlinkRefused) Error() string { return string(e) }
 //     folder d, the server keeps the link, and d/x -> .. then reaches the
 //     folder above remoteDir. Lstat finds this on any server; REALPATH would
 //     depend on the server following links.
-//   - With those two rules every ".." climbs a real folder, so the result is
+//   - A leading ".." that climbs above remoteDir is refused when a part of
+//     the server's real path of remoteDir is still a symlink, which means
+//     the server's REALPATH did not follow links.
+//   - With those rules every ".." climbs a real folder, so the result is
 //     the server's real path of remoteDir joined with the link's folder and
 //     the target. It is compared with remoteDir as configured and with that
 //     real path, so a remoteDir that is a symlink (for example a "current"
@@ -278,6 +281,20 @@ func (s *session) checkSymlinkTarget(remote, target, remoteDir string, allowed [
 			if linked != "" {
 				return symlinkRefused("the target starts with .. and the folder " + linked + " is a symlink on the server")
 			}
+			// A climb above remoteDir starts from realRoot's parent, so
+			// realRoot must be the physical path. A server whose REALPATH
+			// only cleans the text returns remoteDir unchanged even when it
+			// or a folder above it is a symlink; then the allow-list would
+			// judge a folder the server does not use.
+			if leadingDotDots(resolved) > strings.Count(dir, "/") {
+				linked, err := s.linkedFolder("/", realRoot)
+				if err != nil {
+					return err
+				}
+				if linked != "" {
+					return symlinkRefused("the target climbs above the remote folder, and the server did not resolve the symlink " + linked)
+				}
+			}
 		}
 		resolved = path.Join(realRoot, dir, target)
 	}
@@ -294,8 +311,8 @@ func (s *session) checkSymlinkTarget(remote, target, remoteDir string, allowed [
 
 // linkedFolder returns the first folder of dir (relative to remoteDir, with a
 // leading slash, or empty) that is a symlink on the server, or "" when all of
-// them are plain folders. remoteDir itself is not checked: its real path is
-// used instead.
+// them are plain folders. remoteDir itself is not checked. With remoteDir "/"
+// it checks every part of an absolute path.
 func (s *session) linkedFolder(remoteDir, dir string) (string, error) {
 	p := remoteDir
 	for _, part := range strings.Split(strings.Trim(dir, "/"), "/") {
@@ -312,6 +329,18 @@ func (s *session) linkedFolder(remoteDir, dir string) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// leadingDotDots counts the ".." parts at the start of a clean relative path.
+func leadingDotDots(p string) int {
+	n := 0
+	for _, part := range strings.Split(p, "/") {
+		if part != ".." {
+			break
+		}
+		n++
+	}
+	return n
 }
 
 // dotDotAfterName reports whether a ".." part follows a name part, as in
