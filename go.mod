@@ -2,7 +2,7 @@ module devsync
 
 go 1.26.2
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/davidmz/go-pageant v1.1.0
