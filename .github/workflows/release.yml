@@ -1,8 +1,15 @@
 name: Release
 
-# A v* tag publishes a release with devsync.exe and checksums.txt. Both files
-# get a signed build provenance attestation, and the release becomes public
-# only after that.
+# A v* tag makes a draft release with devsync.exe and checksums.txt. Both
+# files get a signed build provenance attestation.
+#
+# This workflow does not publish. The maintainer signs checksums.txt with a
+# key that GitHub never has, uploads checksums.txt.sig and publishes the
+# release with scripts/sign-release.sh. The updater installs only a release
+# whose signature verifies with release-ed25519.pub, so a release made by
+# this workflow alone, or by anyone else with write access, updates nobody.
+# Immutable releases are on: a published release takes no new file, so the
+# signature has to go on while the release is a draft.
 #
 # Two ways in: a person pushes a v* tag, or auto-release.yml calls this
 # workflow with the tag that it just created.
@@ -42,8 +49,10 @@ jobs:
             TAG: ${{ inputs.tag || github.ref_name }}
         steps:
             # A re-run never touches a release that is already public, since
-            # someone may be downloading it. A draft left by a failed run is
-            # replaced.
+            # someone may be downloading it. A draft, from a failed run or one
+            # that waits for its signature, is replaced; the new draft needs
+            # a new signature. sign-release.sh holds on to the draft by its
+            # ID, so a draft replaced while it signs makes it stop.
             - name: Look for an earlier publish
               id: existing
               run: |
@@ -62,6 +71,15 @@ jobs:
                       echo "published=false" >> "$GITHUB_OUTPUT"
                   fi
                   echo "draft=$draft" >> "$GITHUB_OUTPUT"
+
+            # GitHub's Windows runners set core.autocrlf=true, which checks
+            # out every text file with CRLF. That changes the exe: the
+            # embedded ui.html, and the build ID, which hashes the sources.
+            # sign-release.sh builds from an LF checkout and must get the
+            # same exe, so this checkout keeps LF, as in the repository.
+            - name: Keep LF line ends in the checkout
+              if: steps.existing.outputs.published != 'true'
+              run: git config --global core.autocrlf false
 
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               if: steps.existing.outputs.published != 'true'
@@ -106,15 +124,27 @@ jobs:
                   go tool govulncheck ./...
                   go test -count=1 ./...
 
+            # The build is reproducible: sign-release.sh builds the tagged
+            # commit again on the signer's machine and signs only when its
+            # exe is byte for byte this one. Keep the command, the flags and
+            # CGO_ENABLED the same as there.
             - name: Build
               if: steps.existing.outputs.published != 'true'
+              env:
+                  CGO_ENABLED: "0"
               run: |
                   mkdir dist
                   # main.Version turns the update check on (update.go); it is
                   # the tag without the leading v.
                   go build -trimpath -ldflags "-H windowsgui -X main.Version=${TAG#v}" -o dist/devsync.exe
                   cd dist
-                  sha256sum devsync.exe > checksums.txt
+                  # The header line names the release. The signature covers
+                  # it, so the updater refuses this checksums.txt under any
+                  # other tag. sha256sum -c skips it.
+                  {
+                      echo "# devsync release $TAG"
+                      sha256sum devsync.exe
+                  } > checksums.txt
                   cat checksums.txt
 
             - name: Create the draft release
@@ -130,15 +160,15 @@ jobs:
               if: steps.existing.outputs.published != 'true'
               uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
               with:
-                  subject-checksums: dist/checksums.txt
+                  subject-path: dist/devsync.exe
 
-            # Only after the attestation. A tag with a pre-release suffix
-            # (v1.1.0-rc1) becomes a pre-release and never latest; any other
-            # becomes latest.
-            - name: Publish the release
+            - name: Say what comes next
               if: steps.existing.outputs.published != 'true'
               run: |
-                  case "$TAG" in
-                      *-*) gh release edit "$TAG" --draft=false --prerelease ;;
-                      *) gh release edit "$TAG" --draft=false --latest ;;
-                  esac
+                  {
+                      echo "Draft release $TAG is ready. It is not public until it is signed:"
+                      echo
+                      echo '    RELEASE_SIGNING_KEY=<key file> scripts/sign-release.sh '"$TAG"' <approved commit SHA>'
+                      echo
+                      echo "Take the commit SHA from the approved pull request, not from this run."
+                  } >> "$GITHUB_STEP_SUMMARY"

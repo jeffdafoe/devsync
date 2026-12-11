@@ -601,12 +601,18 @@
         const up = s.update;
         $("updateBanner").classList.toggle("hidden", !up.available);
         if (up.available) {
-            $("updateText").textContent = "Version " + up.available + " is available";
+            // A release without a signature is shown, with the reason, but
+            // has no button: devsync never installs it.
+            $("updateText").textContent = "Version " + up.available +
+                (up.blocked ? " cannot be installed." : " is available");
+            $("installUpdate").classList.toggle("hidden", !!up.blocked);
             // The button itself says what is going on, and stays off from the
             // click until this window closes.
             let note = "";
             let button = "Update and restart";
-            if (up.installing) {
+            if (up.blocked) {
+                note = up.blocked;
+            } else if (up.installing) {
                 button = "Downloading…";
             } else if (up.restarting) {
                 button = "Restarting…";
