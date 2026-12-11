@@ -161,12 +161,6 @@ type linkLister struct {
 	fail string
 }
 
-type memLister interface {
-	sftp.FileLister
-	sftp.LstatFileLister
-	sftp.ReadlinkFileLister
-}
-
 func (l linkLister) RealPath(p string) (string, error) {
 	if p == l.fail {
 		return "", os.ErrPermission
