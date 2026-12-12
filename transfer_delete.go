@@ -31,9 +31,60 @@ type deletePlan struct {
 	Dirs   int      `json:"dirs"`
 	Bytes  int64    `json:"bytes"`
 
-	paths []string // the selected items, full paths
-	files []string // remote: everything that is not a folder, symlinks too
-	dirs  []string // remote: folders, parents first
+	paths   []string // the selected items, full paths
+	files   []string // remote: everything that is not a folder, symlinks too
+	dirs    []string // remote: folders, parents first
+	realDir string   // remote: Dir with server symlinks resolved, when planned
+}
+
+// plannedReal is where typed, a path in the plan, was on the server when the
+// plan was made. Below Dir the plan holds no symlinked folders (the walk does
+// not follow symlinks), so it is Dir's resolved path with the rest added.
+func (p *deletePlan) plannedReal(typed string) string {
+	return path.Join(p.realDir, strings.TrimPrefix(typed, p.Dir))
+}
+
+// deleteRefused is the reason recheckDelete gives for stopping one server
+// delete. The connection is fine: only that path is skipped.
+type deleteRefused string
+
+func (e deleteRefused) Error() string { return string(e) }
+
+// recheckDelete runs right before each server delete, manual or automatic
+// (issue #27). The Never delete check at plan or review time ran on the paths
+// as they were then, and the delete can come minutes later. An SFTP remove
+// follows symlinks in the folders above the file, so a folder above it that
+// was turned into a symlink in between (by a less-privileged writer inside the
+// remote tree, or a deploy that repoints a link) would send the delete
+// somewhere else, maybe into a Never delete path, under the same name.
+//
+// So the folder that holds typed is resolved now, the resolved path is checked
+// against the Never delete rules in g (brought up to date first, see
+// refreshGuard), and it is returned: the caller deletes
+// by that path, not by typed. The last part is not resolved: a symlink is
+// removed itself, not what it points at. When want is not "", it is the
+// resolved path the plan saw, and any other answer now refuses the delete.
+//
+// A few milliseconds remain between the resolve and the delete: SFTP has no
+// way to remove a file relative to an open folder. The resolved path has no
+// symlinks in it, so a swap would have to land in exactly that time.
+func (a *App) recheckDelete(s *session, g realGuard, typed, want string) (string, error) {
+	g, err := a.refreshGuard(s, g)
+	if err != nil {
+		return "", err
+	}
+	parent, err := realPath(s, path.Dir(typed))
+	if err != nil {
+		return "", err
+	}
+	real := path.Join(parent, path.Base(typed))
+	if want != "" && real != want {
+		return "", deleteRefused(fmt.Sprintf("(on the server now %s, planned as %s) changed on the server since the check", real, want))
+	}
+	if why := a.realProtected(g, real); why != "" {
+		return "", deleteRefused(fmt.Sprintf("(on the server %s) %s", real, why))
+	}
+	return real, nil
 }
 
 // remoteProtected says why full may not be deleted, or "" when it may.
@@ -81,7 +132,42 @@ type realGuard struct {
 
 type realProtect struct {
 	name string // as written in Never delete
+	at   string // the server entry the rule names, as found under root
 	real string // where it is on the server
+}
+
+// refreshGuard brings g up to date for one delete. A run or a batch can take
+// minutes, and a Never delete path that is a symlink can be pointed elsewhere
+// in that time, so recheckDelete does not trust the targets found at its
+// start. Resolving the remote folder and each protected entry again costs one
+// round trip each; only when the remote folder itself now resolves elsewhere
+// are the Never delete paths searched for again. An error, other than a
+// protected symlink that now points at nothing, refuses the delete.
+func (a *App) refreshGuard(s *session, g realGuard) (realGuard, error) {
+	root, err := realPath(s, a.cfg.RemoteDir)
+	if err != nil {
+		return g, err
+	}
+	if root != g.root {
+		// recheckDelete does not use g.dir, so the remote folder stands in.
+		return a.resolveForDelete(s, a.cfg.RemoteDir)
+	}
+	fresh := g
+	fresh.protect = make([]realProtect, 0, len(g.protect))
+	for _, p := range g.protect {
+		real, err := realPath(s, p.at)
+		// As in protectedTargets: a symlink that points at nothing protects
+		// nothing more.
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return g, err
+		}
+		p.real = real
+		fresh.protect = append(fresh.protect, p)
+	}
+	return fresh, nil
 }
 
 // resolveForDelete resolves the paths for one plan. It runs for every plan,
@@ -104,12 +190,13 @@ func (a *App) resolveForDelete(s *session, dir string) (realGuard, error) {
 		if p == "" {
 			continue
 		}
-		reals, err := protectedTargets(s, g.root, path.Clean(p))
+		targets, err := protectedTargets(s, g.root, path.Clean(p))
 		if err != nil {
 			return g, err
 		}
-		for _, real := range reals {
-			g.protect = append(g.protect, realProtect{name: p, real: real})
+		for _, t := range targets {
+			t.name = p
+			g.protect = append(g.protect, t)
 		}
 	}
 	return g, nil
@@ -121,7 +208,7 @@ func (a *App) resolveForDelete(s *session, dir string) (realGuard, error) {
 // counts: a case-sensitive server can hold both "Storage" and "storage". A
 // path that is not on the server is skipped: it cannot be reached by another
 // name, and the check on the typed path still covers it.
-func protectedTargets(s *session, root, p string) ([]string, error) {
+func protectedTargets(s *session, root, p string) ([]realProtect, error) {
 	// Lowercased like the typed-path rules (not strings.EqualFold, which
 	// differs for some Unicode names), so both checks match the same names.
 	parts := strings.Split(strings.ToLower(p), "/")
@@ -163,7 +250,7 @@ func protectedTargets(s *session, root, p string) ([]string, error) {
 		}
 		found = next
 	}
-	var reals []string
+	var targets []realProtect
 	for _, f := range found {
 		real, err := realPath(s, f)
 		// A symlink that points at nothing protects nothing more.
@@ -173,9 +260,9 @@ func protectedTargets(s *session, root, p string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		reals = append(reals, real)
+		targets = append(targets, realProtect{at: f, real: real})
 	}
-	return reals, nil
+	return targets, nil
 }
 
 func realPath(s *session, p string) (string, error) {
@@ -262,6 +349,7 @@ func (a *App) walkRemoteDelete(p *deletePlan, reqDir string) error {
 		a.addLog("warn", "Manual delete refused in %s: %v", dir, err)
 		return fmt.Errorf("not deleted: %v; use PuTTY for it", err)
 	}
+	p.realDir = g.dir
 	for _, name := range p.Names {
 		full := path.Join(dir, name)
 		if why := a.remoteProtected(full); why != "" {
@@ -396,11 +484,38 @@ func (a *App) startDelete(id int) error {
 
 func (a *App) runRemoteDelete(s *session, p *deletePlan) {
 	start := time.Now()
+	// The Never delete paths are resolved again for the run, not taken from
+	// the plan: a Never delete symlink, or the remote folder, can have been
+	// pointed elsewhere since the confirm dialog.
+	g, err := a.resolveForDelete(s, p.Dir)
+	if err != nil {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.xfer = transferState{nextID: a.xfer.nextID}
+		a.addLogLocked("warn", "Manual delete refused in %s: %v; nothing deleted", p.Dir, err)
+		return
+	}
+
 	var mu sync.Mutex
 	var lost error
 	failed := 0
+	refused := 0
 	removedFiles := 0
 	removedDirs := 0
+	// recheck resolves target right before its delete and returns the path
+	// to delete by, or "" when the delete is refused (logged and counted).
+	recheck := func(target string) (string, error) {
+		real, err := a.recheckDelete(s, g, target, p.plannedReal(target))
+		var why deleteRefused
+		if errors.As(err, &why) {
+			a.addLog("warn", "Manual delete refused: %s %s", target, why)
+			mu.Lock()
+			refused++
+			mu.Unlock()
+			return "", nil
+		}
+		return real, err
+	}
 	stop := func(target string, err error) bool {
 		if isFileError(s, err) {
 			a.addLog("error", "Manual delete: %s: %v", target, err)
@@ -430,7 +545,14 @@ func (a *App) runRemoteDelete(s *session, p *deletePlan) {
 		go func() {
 			defer wg.Done()
 			for f := range work {
-				err := s.sftp.Remove(f)
+				real, err := recheck(f)
+				if err == nil && real == "" {
+					step()
+					continue
+				}
+				if err == nil {
+					err = s.sftp.Remove(real)
+				}
 				step()
 				if err != nil {
 					stop(f, err)
@@ -458,7 +580,14 @@ func (a *App) runRemoteDelete(s *session, p *deletePlan) {
 			break
 		}
 		d := p.dirs[i]
-		err := s.sftp.RemoveDirectory(d)
+		real, err := recheck(d)
+		if err == nil && real == "" {
+			step()
+			continue
+		}
+		if err == nil {
+			err = s.sftp.RemoveDirectory(real)
+		}
 		s.forgetDirs(d)
 		step()
 		if err != nil {
@@ -481,13 +610,20 @@ func (a *App) runRemoteDelete(s *session, p *deletePlan) {
 	if failed > 0 {
 		text += fmt.Sprintf(", %d failed", failed)
 	}
-	left := len(p.files) + len(p.dirs) - removedFiles - removedDirs - failed
+	if refused > 0 {
+		text += fmt.Sprintf(", %d refused", refused)
+	}
+	left := len(p.files) + len(p.dirs) - removedFiles - removedDirs - failed - refused
 	if lost != nil {
 		a.addLogLocked("warn", "%s; stopped, connection lost (%v), %d not deleted", text, lost, left)
 		return
 	}
 	if cancelled && left > 0 {
 		a.addLogLocked("warn", "%s; cancelled, %d not deleted", text, left)
+		return
+	}
+	if refused > 0 {
+		a.addLogLocked("warn", "%s", text)
 		return
 	}
 	a.addLogLocked("info", "%s", text)
