@@ -6,6 +6,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -445,5 +446,280 @@ func TestWatchFolderOnlyDeleteHold(t *testing.T) {
 		if held || !errors.Is(statErr, os.ErrNotExist) {
 			t.Errorf("limit %d: held %v, stat %v; want removed", limit, held, statErr)
 		}
+	}
+}
+
+// followCmd makes remove and rmdir on the in-memory server follow symlinks in
+// the folders above the path, as unlink(2) and rmdir(2) do on a real server.
+// The in-memory server looks the path text up as given, so without this a
+// delete through a swapped folder would miss and prove nothing.
+type followCmd struct {
+	sftp.FileCmder
+	l linkLister
+	// afterRemove, when set, runs after each remove, so a test can change
+	// the server between two deletes of one batch.
+	afterRemove func(cmd sftp.FileCmder)
+}
+
+func (c followCmd) Filecmd(r *sftp.Request) error {
+	if r.Method == "Remove" || r.Method == "Rmdir" {
+		parent, err := c.l.RealPath(path.Dir(r.Filepath))
+		if err != nil {
+			return err
+		}
+		r.Filepath = path.Join(parent, path.Base(r.Filepath))
+	}
+	err := c.FileCmder.Filecmd(r)
+	if r.Method == "Remove" && c.afterRemove != nil {
+		c.afterRemove(c.FileCmder)
+	}
+	return err
+}
+
+// followSession is linkSession whose deletes follow folder symlinks.
+func followSession(t *testing.T) *session {
+	return followSessionHook(t, nil)
+}
+
+func followSessionHook(t *testing.T, afterRemove func(cmd sftp.FileCmder)) *session {
+	t.Helper()
+	h := sftp.InMemHandler()
+	l := linkLister{memLister: h.FileList.(memLister)}
+	h.FileList = l
+	h.FileCmd = followCmd{FileCmder: h.FileCmd, l: l, afterRemove: afterRemove}
+	return memSessionWith(t, h)
+}
+
+func putFiles(t *testing.T, s *session, files ...string) {
+	t.Helper()
+	for _, f := range files {
+		if err := s.sftp.MkdirAll(path.Dir(f)); err != nil {
+			t.Fatal(err)
+		}
+		w, err := s.sftp.Create(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Write([]byte("data"))
+		w.Close()
+	}
+}
+
+// A folder in a confirmed manual delete that is swapped for a symlink before
+// the delete runs must not carry the delete to where the link points: not
+// into a Never delete path, and not anywhere else (issue #27).
+func TestRemoteDeleteFolderSwappedAfterPlan(t *testing.T) {
+	for _, target := range []string{"/srv/main/config", "/elsewhere"} {
+		s := followSession(t)
+		a := testApp(t, s)
+		a.cfg.RemoteDir = "/srv/main"
+		a.cfg.DeleteProtect = []string{"config/"}
+		victim := target + "/app.ini"
+		putFiles(t, s, "/srv/main/uploads/app.ini", victim)
+
+		p, err := a.planDelete(deleteRequest{Remote: true, Dir: "/srv/main", Names: []string{"uploads"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Between the confirm dialog and the delete, the folder becomes a
+		// symlink to target, which holds a file of the same name.
+		if err := s.sftp.Remove("/srv/main/uploads/app.ini"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.sftp.RemoveDirectory("/srv/main/uploads"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.sftp.Symlink(target, "/srv/main/uploads"); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := a.startDelete(p.ID); err != nil {
+			t.Fatal(err)
+		}
+		waitTransfer(t, a)
+		if _, err := s.sftp.Lstat(victim); err != nil {
+			t.Errorf("%s: the delete followed the swapped folder: %v", target, err)
+		}
+		refused := false
+		for _, e := range allLogs(a) {
+			if e.Kind == "warn" && strings.Contains(e.Text, "refused: /srv/main/uploads/app.ini") {
+				refused = true
+			}
+		}
+		if !refused {
+			t.Errorf("%s: no refusal logged", target)
+		}
+		if e := lastLog(a); e.Kind != "warn" || !strings.Contains(e.Text, "1 refused") {
+			t.Errorf("%s: summary %+v", target, e)
+		}
+	}
+}
+
+// An automatic delete under a server folder that is a symlink into a Never
+// delete path is refused: the typed path is outside it, the resolved one is
+// inside (issue #27). Other deletes in the batch still go ahead.
+func TestWatchDeleteThroughSymlinkIntoProtected(t *testing.T) {
+	s := followSession(t)
+	a := testApp(t, s)
+	a.cfg.RemoteDir = "/srv/main"
+	a.cfg.DeleteEnabled = true
+	a.cfg.DeleteDirs = []string{"app"}
+	a.cfg.DeleteProtect = []string{"config/"}
+	a.cfg.ProtectGitignored = false
+	a.cfg.DeleteConfirmOver = 5
+	putFiles(t, s, "/srv/main/config/secret.ini", "/srv/main/app/old.txt")
+	if err := s.sftp.Symlink("/srv/main/config", "/srv/main/app/cfg"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.deleteOrReview(s, []string{"app/cfg/secret.ini", "app/old.txt"}, nil, nil, "watch"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.sftp.Lstat("/srv/main/config/secret.ini"); err != nil {
+		t.Fatalf("protected file deleted through the symlinked folder: %v", err)
+	}
+	if _, err := s.sftp.Lstat("/srv/main/app/old.txt"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unprotected file not deleted: %v", err)
+	}
+	refused := false
+	for _, e := range allLogs(a) {
+		if e.Kind == "warn" && strings.Contains(e.Text, "app/cfg/secret.ini: delete refused") &&
+			strings.Contains(e.Text, "Never delete path config/") {
+			refused = true
+		}
+	}
+	if !refused {
+		t.Fatalf("no refusal logged: %v", allLogs(a))
+	}
+}
+
+func allLogs(a *App) []logEntry {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]logEntry(nil), a.log...)
+}
+
+// A Never delete path that is a symlink and is pointed elsewhere during a
+// batch protects its new target for the rest of the batch: the protected
+// targets are resolved again for each delete, not once per batch.
+func TestWatchDeleteProtectedLinkRepointedMidBatch(t *testing.T) {
+	var once sync.Once
+	// After the first delete, storage (Never delete) is pointed at /data/b,
+	// which app/media also points at.
+	repoint := func(cmd sftp.FileCmder) {
+		once.Do(func() {
+			if err := cmd.Filecmd(sftp.NewRequest("Remove", "/srv/main/storage")); err != nil {
+				t.Errorf("repoint: %v", err)
+			}
+			// For Symlink the in-memory server takes Filepath as the target.
+			r := sftp.NewRequest("Symlink", "/data/b")
+			r.Target = "/srv/main/storage"
+			if err := cmd.Filecmd(r); err != nil {
+				t.Errorf("repoint: %v", err)
+			}
+		})
+	}
+	s := followSessionHook(t, repoint)
+	a := testApp(t, s)
+	a.cfg.RemoteDir = "/srv/main"
+	a.cfg.DeleteEnabled = true
+	a.cfg.DeleteDirs = []string{"app"}
+	a.cfg.DeleteProtect = []string{"storage/"}
+	a.cfg.ProtectGitignored = false
+	a.cfg.DeleteConfirmOver = 5
+	a.cfg.ParallelUploads = 1 // the deletes run in the order given
+	putFiles(t, s, "/data/a/keep.txt", "/data/b/one.jpg", "/data/b/two.jpg")
+	if err := s.sftp.MkdirAll("/srv/main/app"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.sftp.Symlink("/data/a", "/srv/main/storage"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.sftp.Symlink("/data/b", "/srv/main/app/media"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.deleteOrReview(s, []string{"app/media/one.jpg", "app/media/two.jpg"}, nil, nil, "watch"); err != nil {
+		t.Fatal(err)
+	}
+	// Before the repoint, a delete through the alias into an unprotected
+	// folder goes ahead.
+	if _, err := s.sftp.Lstat("/data/b/one.jpg"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("delete through an unprotected alias: %v", err)
+	}
+	if _, err := s.sftp.Lstat("/data/b/two.jpg"); err != nil {
+		t.Fatalf("deleted in the new target of a Never delete link: %v", err)
+	}
+	refused := false
+	for _, e := range allLogs(a) {
+		if e.Kind == "warn" && strings.Contains(e.Text, "app/media/two.jpg: delete refused") &&
+			strings.Contains(e.Text, "Never delete path storage/") {
+			refused = true
+		}
+	}
+	if !refused {
+		t.Fatalf("no refusal logged: %v", allLogs(a))
+	}
+}
+
+// A Never delete symlink that points at nothing when a batch starts, and at a
+// folder later in the batch, protects that folder from then on.
+func TestWatchDeleteDanglingProtectedLinkGoesLive(t *testing.T) {
+	var once sync.Once
+	// After the first delete, /data/c is made and two.jpg moved into it, so
+	// storage (Never delete) and app/late both lead there.
+	goLive := func(cmd sftp.FileCmder) {
+		once.Do(func() {
+			if err := cmd.Filecmd(sftp.NewRequest("Mkdir", "/data/c")); err != nil {
+				t.Errorf("mkdir: %v", err)
+			}
+			r := sftp.NewRequest("Rename", "/data/b/two.jpg")
+			r.Target = "/data/c/two.jpg"
+			if err := cmd.Filecmd(r); err != nil {
+				t.Errorf("rename: %v", err)
+			}
+		})
+	}
+	s := followSessionHook(t, goLive)
+	a := testApp(t, s)
+	a.cfg.RemoteDir = "/srv/main"
+	a.cfg.DeleteEnabled = true
+	a.cfg.DeleteDirs = []string{"app"}
+	a.cfg.DeleteProtect = []string{"storage/"}
+	a.cfg.ProtectGitignored = false
+	a.cfg.DeleteConfirmOver = 5
+	a.cfg.ParallelUploads = 1 // the deletes run in the order given
+	putFiles(t, s, "/data/b/one.jpg", "/data/b/two.jpg")
+	if err := s.sftp.MkdirAll("/srv/main/app"); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		"/srv/main/storage":   "/data/c",
+		"/srv/main/app/media": "/data/b",
+		"/srv/main/app/late":  "/data/c",
+	} {
+		if err := s.sftp.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := a.deleteOrReview(s, []string{"app/media/one.jpg", "app/late/two.jpg"}, nil, nil, "watch"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.sftp.Lstat("/data/b/one.jpg"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("delete through an unprotected alias: %v", err)
+	}
+	if _, err := s.sftp.Lstat("/data/c/two.jpg"); err != nil {
+		t.Fatalf("deleted in the target of a Never delete link that went live: %v", err)
+	}
+	refused := false
+	for _, e := range allLogs(a) {
+		if e.Kind == "warn" && strings.Contains(e.Text, "app/late/two.jpg: delete refused") &&
+			strings.Contains(e.Text, "Never delete path storage/") {
+			refused = true
+		}
+	}
+	if !refused {
+		t.Fatalf("no refusal logged: %v", allLogs(a))
 	}
 }

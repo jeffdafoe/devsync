@@ -235,6 +235,32 @@ func (a *App) deleteOrReview(s *session, files, dirs, keep []string, source stri
 // main does not have, deepest first. Paths not done when the connection drops
 // go back to the removal queue and are checked again after the reconnect.
 func (a *App) executeDeletes(s *session, files, dirs []string) error {
+	if len(files) == 0 && len(dirs) == 0 {
+		return nil
+	}
+	// inDeleteArea checked the typed paths only. Each delete below is checked
+	// again on its resolved path right before it runs (recheckDelete), so a
+	// folder that is a server symlink into a Never delete path, or that became
+	// one after the check, cannot carry the delete there (issue #27).
+	g, err := a.resolveForDelete(s, a.cfg.RemoteDir)
+	if err != nil {
+		if !isFileError(s, err) {
+			// Connection trouble: keep the paths for after the reconnect.
+			a.mu.Lock()
+			for _, rel := range append(append([]string(nil), files...), dirs...) {
+				a.removalsReady[rel] = true
+			}
+			a.mu.Unlock()
+			return err
+		}
+		a.addLog("error", "Deletes refused, the Never delete check cannot run: %v", err)
+		return nil
+	}
+	// refuse logs a delete that recheckDelete stopped.
+	refuse := func(rel string, why deleteRefused) {
+		a.addLog("warn", "%s: delete refused: %s", rel, why)
+	}
+
 	if len(files) > 0 {
 		a.mu.Lock()
 		a.deleting = true
@@ -258,7 +284,18 @@ func (a *App) executeDeletes(s *session, files, dirs []string) error {
 		go func() {
 			defer wg.Done()
 			for rel := range work {
-				err := s.sftp.Remove(a.remotePath(rel))
+				real, err := a.recheckDelete(s, g, a.remotePath(rel), "")
+				var why deleteRefused
+				if errors.As(err, &why) {
+					refuse(rel, why)
+					a.mu.Lock()
+					a.deleteDone++
+					a.mu.Unlock()
+					continue
+				}
+				if err == nil {
+					err = s.sftp.Remove(real)
+				}
 				if err != nil && !errors.Is(err, os.ErrNotExist) && !isFileError(s, err) {
 					s.fail(err)
 					undoneMu.Lock()
@@ -323,7 +360,15 @@ func (a *App) executeDeletes(s *session, files, dirs []string) error {
 	removed := 0
 	for _, d := range order {
 		remote := a.remotePath(d)
-		err := s.sftp.RemoveDirectory(remote)
+		real, err := a.recheckDelete(s, g, remote, "")
+		var why deleteRefused
+		if errors.As(err, &why) {
+			refuse(d, why)
+			continue
+		}
+		if err == nil {
+			err = s.sftp.RemoveDirectory(real)
+		}
 		if err != nil {
 			// Not empty, or already gone: both are fine.
 			if !isFileError(s, err) {
