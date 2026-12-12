@@ -66,8 +66,10 @@ func (e deleteRefused) Error() string { return string(e) }
 // resolved path the plan saw, and any other answer now refuses the delete.
 //
 // A few milliseconds remain between the resolve and the delete: SFTP has no
-// way to remove a file relative to an open folder. The resolved path has no
-// symlinks in it, so a swap would have to land in exactly that time.
+// way to remove a file relative to an open folder. The resolved parent has no
+// symlinks in it, so a swap would have to land in exactly that time. That
+// holds where the server's REALPATH resolves symlinks, as OpenSSH's does; the
+// plan-time check in resolveForDelete depends on the same.
 func (a *App) recheckDelete(s *session, g realGuard, typed, want string) (string, error) {
 	g, err := a.refreshGuard(s, g)
 	if err != nil {
@@ -128,6 +130,10 @@ type realGuard struct {
 	dir     string // the folder shown in the panel
 	root    string // the remote folder
 	protect []realProtect
+	// dangling are server entries a Never delete path names that pointed at
+	// nothing when found. They protect nothing yet, but refreshGuard watches
+	// them: once one resolves, the Never delete paths are searched again.
+	dangling []string
 }
 
 type realProtect struct {
@@ -139,26 +145,43 @@ type realProtect struct {
 // refreshGuard brings g up to date for one delete. A run or a batch can take
 // minutes, and a Never delete path that is a symlink can be pointed elsewhere
 // in that time, so recheckDelete does not trust the targets found at its
-// start. Resolving the remote folder and each protected entry again costs one
-// round trip each; only when the remote folder itself now resolves elsewhere
-// are the Never delete paths searched for again. An error, other than a
-// protected symlink that now points at nothing, refuses the delete.
+// start. Resolving the remote folder and each protected or dangling entry
+// again costs one round trip each. When the remote folder now resolves
+// elsewhere, or a dangling entry now resolves, the Never delete paths are
+// searched for again in full. An error, other than an entry that points at
+// nothing, refuses the delete.
+//
+// Not seen until then: a new entry made during the run whose name matches a
+// Never delete path in another case. Making one needs write access to the
+// folder that holds the Never delete path.
 func (a *App) refreshGuard(s *session, g realGuard) (realGuard, error) {
+	// recheckDelete does not use g.dir, so the remote folder stands in.
+	again := func() (realGuard, error) { return a.resolveForDelete(s, a.cfg.RemoteDir) }
 	root, err := realPath(s, a.cfg.RemoteDir)
 	if err != nil {
 		return g, err
 	}
 	if root != g.root {
-		// recheckDelete does not use g.dir, so the remote folder stands in.
-		return a.resolveForDelete(s, a.cfg.RemoteDir)
+		return again()
+	}
+	for _, d := range g.dangling {
+		_, err := realPath(s, d)
+		if err == nil {
+			return again()
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return g, err
+		}
 	}
 	fresh := g
 	fresh.protect = make([]realProtect, 0, len(g.protect))
+	fresh.dangling = append([]string(nil), g.dangling...)
 	for _, p := range g.protect {
 		real, err := realPath(s, p.at)
 		// As in protectedTargets: a symlink that points at nothing protects
-		// nothing more.
+		// nothing more, until it points somewhere again.
 		if errors.Is(err, os.ErrNotExist) {
+			fresh.dangling = append(fresh.dangling, p.at)
 			continue
 		}
 		if err != nil {
@@ -190,7 +213,7 @@ func (a *App) resolveForDelete(s *session, dir string) (realGuard, error) {
 		if p == "" {
 			continue
 		}
-		targets, err := protectedTargets(s, g.root, path.Clean(p))
+		targets, dangling, err := protectedTargets(s, g.root, path.Clean(p))
 		if err != nil {
 			return g, err
 		}
@@ -198,6 +221,7 @@ func (a *App) resolveForDelete(s *session, dir string) (realGuard, error) {
 			t.name = p
 			g.protect = append(g.protect, t)
 		}
+		g.dangling = append(g.dangling, dangling...)
 	}
 	return g, nil
 }
@@ -207,8 +231,9 @@ func (a *App) resolveForDelete(s *session, dir string) (realGuard, error) {
 // is matched against the folder's entries without case, and every match
 // counts: a case-sensitive server can hold both "Storage" and "storage". A
 // path that is not on the server is skipped: it cannot be reached by another
-// name, and the check on the typed path still covers it.
-func protectedTargets(s *session, root, p string) ([]realProtect, error) {
+// name, and the check on the typed path still covers it. Entries on the way
+// that point at nothing are returned in dangling.
+func protectedTargets(s *session, root, p string) (targets []realProtect, dangling []string, err error) {
 	// Lowercased like the typed-path rules (not strings.EqualFold, which
 	// differs for some Unicode names), so both checks match the same names.
 	parts := strings.Split(strings.ToLower(p), "/")
@@ -222,7 +247,7 @@ func protectedTargets(s *session, root, p string) ([]realProtect, error) {
 				continue
 			}
 			if err != nil {
-				return nil, fmt.Errorf("cannot list %s on the server: %w", dir, err)
+				return nil, nil, fmt.Errorf("cannot list %s on the server: %w", dir, err)
 			}
 			for _, e := range entries {
 				if strings.ToLower(e.Name()) != part {
@@ -236,10 +261,11 @@ func protectedTargets(s *session, root, p string) ([]realProtect, error) {
 					}
 					fi, err := s.sftp.Stat(full)
 					if errors.Is(err, os.ErrNotExist) {
+						dangling = append(dangling, full)
 						continue
 					}
 					if err != nil {
-						return nil, fmt.Errorf("cannot check %s on the server: %w", full, err)
+						return nil, nil, fmt.Errorf("cannot check %s on the server: %w", full, err)
 					}
 					if !fi.IsDir() {
 						continue
@@ -250,19 +276,19 @@ func protectedTargets(s *session, root, p string) ([]realProtect, error) {
 		}
 		found = next
 	}
-	var targets []realProtect
 	for _, f := range found {
 		real, err := realPath(s, f)
 		// A symlink that points at nothing protects nothing more.
 		if errors.Is(err, os.ErrNotExist) {
+			dangling = append(dangling, f)
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		targets = append(targets, realProtect{at: f, real: real})
 	}
-	return targets, nil
+	return targets, dangling, nil
 }
 
 func realPath(s *session, p string) (string, error) {

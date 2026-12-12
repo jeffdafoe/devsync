@@ -661,3 +661,65 @@ func TestWatchDeleteProtectedLinkRepointedMidBatch(t *testing.T) {
 		t.Fatalf("no refusal logged: %v", allLogs(a))
 	}
 }
+
+// A Never delete symlink that points at nothing when a batch starts, and at a
+// folder later in the batch, protects that folder from then on.
+func TestWatchDeleteDanglingProtectedLinkGoesLive(t *testing.T) {
+	var once sync.Once
+	// After the first delete, /data/c is made and two.jpg moved into it, so
+	// storage (Never delete) and app/late both lead there.
+	goLive := func(cmd sftp.FileCmder) {
+		once.Do(func() {
+			if err := cmd.Filecmd(sftp.NewRequest("Mkdir", "/data/c")); err != nil {
+				t.Errorf("mkdir: %v", err)
+			}
+			r := sftp.NewRequest("Rename", "/data/b/two.jpg")
+			r.Target = "/data/c/two.jpg"
+			if err := cmd.Filecmd(r); err != nil {
+				t.Errorf("rename: %v", err)
+			}
+		})
+	}
+	s := followSessionHook(t, goLive)
+	a := testApp(t, s)
+	a.cfg.RemoteDir = "/srv/main"
+	a.cfg.DeleteEnabled = true
+	a.cfg.DeleteDirs = []string{"app"}
+	a.cfg.DeleteProtect = []string{"storage/"}
+	a.cfg.ProtectGitignored = false
+	a.cfg.DeleteConfirmOver = 5
+	a.cfg.ParallelUploads = 1 // the deletes run in the order given
+	putFiles(t, s, "/data/b/one.jpg", "/data/b/two.jpg")
+	if err := s.sftp.MkdirAll("/srv/main/app"); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		"/srv/main/storage":   "/data/c",
+		"/srv/main/app/media": "/data/b",
+		"/srv/main/app/late":  "/data/c",
+	} {
+		if err := s.sftp.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := a.deleteOrReview(s, []string{"app/media/one.jpg", "app/late/two.jpg"}, nil, nil, "watch"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.sftp.Lstat("/data/b/one.jpg"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("delete through an unprotected alias: %v", err)
+	}
+	if _, err := s.sftp.Lstat("/data/c/two.jpg"); err != nil {
+		t.Fatalf("deleted in the target of a Never delete link that went live: %v", err)
+	}
+	refused := false
+	for _, e := range allLogs(a) {
+		if e.Kind == "warn" && strings.Contains(e.Text, "app/late/two.jpg: delete refused") &&
+			strings.Contains(e.Text, "Never delete path storage/") {
+			refused = true
+		}
+	}
+	if !refused {
+		t.Fatalf("no refusal logged: %v", allLogs(a))
+	}
+}
