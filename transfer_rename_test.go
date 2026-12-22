@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -110,6 +111,89 @@ func TestRemoteRenameAndMkdir(t *testing.T) {
 	}
 	if err := a.renameItem(true, "/srv/x", "made", "../keep"); err == nil {
 		t.Error("accepted a name with a slash")
+	}
+}
+
+// A folder opened through a server symlink must not get a rename around Never
+// delete: the check also runs on the resolved path, as for a delete.
+func TestRemoteRenameThroughSymlink(t *testing.T) {
+	s := linkSession(t, "")
+	a := testApp(t, s)
+	a.cfg.RemoteDir = "/srv/main"
+	// storage/new is not on the server: it can only be the new name.
+	a.cfg.DeleteProtect = []string{"storage/app/", "storage/new/"}
+	putFiles(t, s, "/srv/main/storage/app/conf.ini", "/srv/main/storage/other/x.txt",
+		"/srv/main/data/one.txt", "/srv/main/data/sub/x.txt", "/srv/main/public/index.php")
+	for link, target := range map[string]string{
+		"/srv/main/public/storage": "/srv/main/storage/app",
+		"/srv/main/public/parent":  "/srv/main/storage",
+		"/srv/main/public/data":    "/srv/main/data",
+	} {
+		if err := s.sftp.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	refused := []struct{ why, dir, from, to string }{
+		{"a file inside", "/srv/main/public/storage", "conf.ini", "gone.ini"},
+		{"the folder itself", "/srv/main/public/parent", "app", "app2"},
+		{"another folder to", "/srv/main/public/parent", "other", "new"},
+	}
+	for _, c := range refused {
+		err := a.renameItem(true, c.dir, c.from, c.to)
+		if err == nil || !strings.Contains(err.Error(), "Never delete") {
+			t.Errorf("rename of %s a Never delete path through a symlink: err %v", c.why, err)
+			continue
+		}
+		if e := lastLog(a); e.Kind != "warn" || !strings.Contains(e.Text, "Manual rename refused") {
+			t.Errorf("rename of %s: refusal not logged: %v", c.why, e)
+		}
+	}
+	if _, err := s.sftp.Lstat("/srv/main/storage/app/conf.ini"); err != nil {
+		t.Fatalf("protected file moved: %v", err)
+	}
+
+	// A link to a folder that is not protected still works.
+	if err := a.renameItem(true, "/srv/main/public/data", "one.txt", "two.txt"); err != nil {
+		t.Fatalf("rename in an unprotected folder: %v", err)
+	}
+	if _, err := s.sftp.Lstat("/srv/main/data/two.txt"); err != nil {
+		t.Fatalf("renamed file: %v", err)
+	}
+
+	// Sync knows the folder by its path without the symlink. That entry must
+	// go too, or sync would not make the folder again.
+	s.dirs.Store("/srv/main/data/sub", true)
+	if err := a.renameItem(true, "/srv/main/public/data", "sub", "sub2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.dirs.Load("/srv/main/data/sub"); ok {
+		t.Error("cache still has the folder renamed through a symlink")
+	}
+
+	// The symlink itself is not under Never delete; its target stays.
+	if err := a.renameItem(true, "/srv/main/public", "storage", "files"); err != nil {
+		t.Fatalf("rename of the symlink itself: %v", err)
+	}
+	if target, err := s.sftp.ReadLink("/srv/main/public/files"); err != nil || target != "/srv/main/storage/app" {
+		t.Fatalf("renamed symlink: target %q, err %v", target, err)
+	}
+	if _, err := s.sftp.Lstat("/srv/main/storage/app/conf.ini"); err != nil {
+		t.Fatalf("symlink target moved: %v", err)
+	}
+}
+
+// When the server cannot resolve the paths, the Never delete check cannot be
+// trusted, so the rename is refused.
+func TestRemoteRenameRealPathFailRefuses(t *testing.T) {
+	s := linkSession(t, "/srv")
+	a := testApp(t, s)
+	putFiles(t, s, "/srv/one.txt")
+	if err := a.renameItem(true, "/srv", "one.txt", "two.txt"); err == nil || !strings.Contains(err.Error(), "not renamed") {
+		t.Fatalf("err %v", err)
+	}
+	if _, err := s.sftp.Lstat("/srv/one.txt"); err != nil {
+		t.Fatalf("file moved: %v", err)
 	}
 }
 

@@ -126,22 +126,48 @@ func (a *App) renameRemote(dir, oldName, newName string) error {
 	}
 	from := path.Join(dir, oldName)
 	to := path.Join(dir, newName)
-	for _, p := range []string{from, to} {
-		if why := a.remoteProtected(p); why != "" {
-			a.addLog("warn", "Manual rename refused: %s %s", p, why)
-			return fmt.Errorf("not renamed: %s %s; use PuTTY for it", p, why)
+	// As for a delete: a folder opened through a server symlink has a typed
+	// path outside a Never delete path while its contents are inside it, so
+	// the check also runs on the resolved paths. The names themselves are not
+	// resolved: renaming a symlink renames the link, not what it points at.
+	g, err := a.resolveForDelete(s, dir)
+	if err != nil {
+		a.addLog("warn", "Manual rename refused in %s: %v", dir, err)
+		return fmt.Errorf("not renamed: %v; use PuTTY for it", err)
+	}
+	realFrom := path.Join(g.dir, oldName)
+	realTo := path.Join(g.dir, newName)
+	for _, p := range []struct{ typed, real string }{{from, realFrom}, {to, realTo}} {
+		if why := a.remoteProtected(p.typed); why != "" {
+			a.addLog("warn", "Manual rename refused: %s %s", p.typed, why)
+			return fmt.Errorf("not renamed: %s %s; use PuTTY for it", p.typed, why)
+		}
+		if why := a.realProtected(g, p.real); why != "" {
+			a.addLog("warn", "Manual rename refused: %s (on the server %s) %s", p.typed, p.real, why)
+			return fmt.Errorf("not renamed: %s (on the server %s) %s; use PuTTY for it", p.typed, p.real, why)
 		}
 	}
-	if _, err := s.sftp.Lstat(from); err != nil {
+	// By the resolved paths, so a symlink in dir that is pointed elsewhere
+	// after the check does not redirect the rename. As with a delete, a change
+	// on the resolved path itself in the few milliseconds left is not caught.
+	if _, err := s.sftp.Lstat(realFrom); err != nil {
 		return err
 	}
-	if _, err := s.sftp.Lstat(to); err == nil {
+	if _, err := s.sftp.Lstat(realTo); err == nil {
 		return fmt.Errorf("%s already exists", to)
-	}
-	if err := s.sftp.Rename(from, to); err != nil {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	s.forgetDirs(from)
+	if err := s.sftp.Rename(realFrom, realTo); err != nil {
+		return err
+	}
+	if g.dir == dir {
+		s.forgetDirs(from)
+	} else {
+		// Renamed through a symlink: the cache can hold the folder under
+		// another path, so all of it goes. Sync fills it again.
+		s.dirs.Clear()
+	}
 	a.addLog("info", "Renamed on the server %s to %s", from, newName)
 	return nil
 }
