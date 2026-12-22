@@ -75,11 +75,12 @@ without that click.
 1. A change on `main` that alters the exe gets the next patch version:
    `auto-release.yml` creates the `v*` tag. For a minor or major version, a
    person pushes the tag.
-2. `release.yml` checks that the tagged commit is on `main`'s first-parent
-   history, runs vet, govulncheck and the tests, builds `devsync.exe`,
-   writes `checksums.txt` (the `# devsync release vX.Y.Z` line and the exe's
-   SHA-256), attests the exe and makes a **draft** release. A draft is not
-   public, and the updater does not see it.
+2. `release.yml` runs vet, govulncheck and the tests in a job with a
+   read-only token. Then it checks that the tagged commit is on `main`'s
+   first-parent history, builds `devsync.exe`, writes `checksums.txt` (the
+   `# devsync release vX.Y.Z` line and the exe's SHA-256), attests
+   the exe and makes a **draft** release. A draft is not public, and the
+   updater does not see it.
 3. The maintainer signs and publishes the draft, giving the full SHA of the
    commit on `main` that they approved for the release. It comes from
    somewhere other than the draft or the tag, for example the merge commit
@@ -110,8 +111,9 @@ version) and the committed `rsrc_windows_amd64.syso`.
 The rebuild shows that the release is what the approved commit builds to. It
 does not check the commit's dependencies: both builds download the same
 modules, which `go.sum` pins, so a malicious module version already in
-`go.sum` goes into both exes and the rebuild matches. Dependency changes are
-reviewed in their pull requests (see [Security](#security)).
+`go.sum` goes into both exes and the rebuild matches. Minor and patch updates
+of dependencies merge without a person (see [Security](#security)), so look at
+the `go.mod` changes since the last release before you sign.
 
 The private key stays on the maintainer's machine. GitHub never has it. So
 the release workflow, or anyone with write access to the repository, can
@@ -251,7 +253,10 @@ These checks watch the code and its dependencies:
   packages in the dependency changes of a pull request.
 - **[Dependabot](https://docs.github.com/en/code-security/dependabot)** opens
   updates for the Go modules and the GitHub Actions, which are pinned to
-  commit SHAs. A weekly workflow (`.github/workflows/stale-pins.yml`) also
+  commit SHAs. An update is proposed at least 7 days after its release, so a
+  bad release can be found first; security updates do not wait. Minor and patch
+  updates merge by themselves when the required checks pass, and major ones
+  wait for a person. A weekly workflow (`.github/workflows/stale-pins.yml`) also
   checks the Go toolchain version, Go modules whose next major version exists,
   Dependabot pull requests that wait for a person, and changes on `main` that
   no release carries yet.
