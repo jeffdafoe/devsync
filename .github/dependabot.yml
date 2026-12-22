@@ -5,6 +5,11 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    # Wait 7 days after a release before an update is proposed. Non-major
+    # updates auto-merge with no human review, so this wait is the time a bad
+    # release has to be found and withdrawn. Security updates do not wait.
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: github-actions
     directory: /

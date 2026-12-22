@@ -1,7 +1,7 @@
 name: Release
 
-# A v* tag makes a draft release with devsync.exe and checksums.txt. Both
-# files get a signed build provenance attestation.
+# A v* tag makes a draft release with devsync.exe and checksums.txt. The exe
+# gets a signed build provenance attestation.
 #
 # This workflow does not publish. The maintainer signs checksums.txt with a
 # key that GitHub never has, uploads checksums.txt.sig and publishes the
@@ -29,8 +29,47 @@ permissions:
     contents: read
 
 jobs:
+    # The same gate as CI: a tag on a commit that CI never saw must not ship
+    # unchecked.
+    #
+    # It is a job of its own because it runs code from the dependencies (the
+    # tests link them, and govulncheck is one). That code gets a read-only
+    # token here. In the release job it could use that job's token to write to
+    # the repository and to attest any file.
+    test:
+        name: Vet, vulnerability check and test
+        runs-on: windows-latest
+        timeout-minutes: 15
+        permissions:
+            contents: read
+        defaults:
+            run:
+                shell: bash
+        steps:
+            - name: Keep LF line ends in the checkout
+              run: git config --global core.autocrlf false
+
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  ref: refs/tags/${{ inputs.tag || github.ref_name }}
+                  persist-credentials: false
+
+            - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+              with:
+                  go-version-file: go.mod
+
+            - name: Vet
+              run: go vet ./...
+
+            - name: Vulnerability check
+              run: go tool govulncheck ./...
+
+            - name: Test
+              run: go test -count=1 ./...
+
     release:
         name: Build and Release
+        needs: test
         runs-on: windows-latest
         timeout-minutes: 20
         permissions:
@@ -114,16 +153,12 @@ jobs:
               if: steps.existing.outputs.published != 'true'
               with:
                   go-version-file: go.mod
+                  # No cache: it is shared with jobs that run code from the
+                  # dependencies, which could leave a changed build result in
+                  # it for this exe.
+                  cache: false
 
-            # The same gate as CI: a tag on a commit that CI never saw must not
-            # ship unchecked.
-            - name: Vet, vulnerability check and test
-              if: steps.existing.outputs.published != 'true'
-              run: |
-                  go vet ./...
-                  go tool govulncheck ./...
-                  go test -count=1 ./...
-
+            # This job only compiles; it runs no code from the dependencies.
             # The build is reproducible: sign-release.sh builds the tagged
             # commit again on the signer's machine and signs only when its
             # exe is byte for byte this one. Keep the command, the flags and
