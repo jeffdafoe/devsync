@@ -26,6 +26,10 @@ var pageHTML string
 var instanceMutex windows.Handle
 
 func main() {
+	if err := restrictDLLSearch(); err != nil {
+		showWarning("devsync", "Cannot limit where Windows looks for DLLs: "+err.Error())
+		return
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		showWarning("devsync", err.Error())
@@ -89,6 +93,18 @@ func main() {
 		go ui.pushLoop()
 	}
 	w.Run()
+}
+
+// restrictDLLSearch makes Windows look only in System32 for a DLL that is
+// loaded by name. It must run before the window opens: go-webview2 first tries
+// to load WebView2Loader.dll by name and uses its built-in copy only when that
+// fails. Without this, Windows would also look in the exe's folder, the current
+// folder and PATH, and run a WebView2Loader.dll that someone put there.
+//
+// It holds for the whole process and cannot be undone. A DLL loaded by its
+// full path, as the WebView2 runtime is, still loads.
+func restrictDLLSearch() error {
+	return windows.SetDefaultDllDirectories(windows.LOAD_LIBRARY_SEARCH_SYSTEM32)
 }
 
 func singleInstance(cfg *Config, wait bool) bool {
