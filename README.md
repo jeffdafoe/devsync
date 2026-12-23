@@ -255,11 +255,12 @@ These checks watch the code and its dependencies:
   updates for the Go modules and the GitHub Actions, which are pinned to
   commit SHAs. An update is proposed at least 7 days after its release, so a
   bad release can be found first; security updates do not wait. Minor and patch
-  updates merge by themselves when the required checks pass, and major ones
-  wait for a person. A weekly workflow (`.github/workflows/stale-pins.yml`) also
-  checks the Go toolchain version, Go modules whose next major version exists,
-  Dependabot pull requests that wait for a person, and changes on `main` that
-  no release carries yet.
+  updates merge by themselves when the required checks pass, one after the
+  other (`.github/workflows/dependabot-queue.yml` updates the next one after
+  each merge), and major ones wait for a person. A weekly workflow
+  (`.github/workflows/stale-pins.yml`) also checks the Go toolchain version, Go
+  modules whose next major version exists, Dependabot pull requests that wait
+  for a person, and changes on `main` that no release carries yet.
 - **Release attestation:** each release's exe has a signed build provenance
   attestation (see [Download](#download)).
 - **Release signature:** the maintainer builds each release again, checks

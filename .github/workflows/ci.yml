@@ -1,7 +1,7 @@
 name: "CI"
 
 # Build and test gate. devsync is a Windows program (WebView2, Pageant,
-# ReadDirectoryChangesW, the Recycle Bin), so the job runs on a Windows runner:
+# ReadDirectoryChangesW, the Recycle Bin), so its job runs on a Windows runner:
 # the tests call the same Windows APIs as the app.
 
 on:
@@ -75,3 +75,20 @@ jobs:
                   name: devsync-${{ github.sha }}
                   path: devsync.exe
                   if-no-files-found: error
+
+    # On Linux, where dependabot-queue.yml runs the script. The test starts
+    # many short processes, which is slow on Windows.
+    script-tests:
+        name: Script Tests
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        permissions:
+            contents: read
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: dependabot-queue
+              run: bash .github/scripts/test-dependabot-queue.sh
