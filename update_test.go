@@ -5,9 +5,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -59,18 +61,41 @@ func fakeRelease(t *testing.T, tag string, exe []byte, checksums string, sig []b
 	return &exeDownloads
 }
 
-// testSigningKey makes a throwaway key pair, makes the updater verify with
-// its public half for the rest of the test, and returns the private half.
-func testSigningKey(t *testing.T) ed25519.PrivateKey {
+// testReleaseKeys makes two throwaway key pairs, a signing key and a backup
+// key, makes the updater trust their public halves for the rest of the test,
+// and returns the private halves.
+func testReleaseKeys(t *testing.T) (signing, backup ed25519.PrivateKey) {
 	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	signingPub, signing, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := releaseVerifyKey
-	releaseVerifyKey = pub
-	t.Cleanup(func() { releaseVerifyKey = old })
-	return priv
+	backupPub, backup, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := releaseVerifyKeys
+	releaseVerifyKeys = []ed25519.PublicKey{signingPub, backupPub}
+	t.Cleanup(func() { releaseVerifyKeys = old })
+	return signing, backup
+}
+
+// testSigningKey is testReleaseKeys for a test that needs only the signing
+// key.
+func testSigningKey(t *testing.T) ed25519.PrivateKey {
+	t.Helper()
+	signing, _ := testReleaseKeys(t)
+	return signing
+}
+
+// publicKeyPEM is pub as a key file, the format of release-ed25519.pub.
+func publicKeyPEM(t *testing.T, pub ed25519.PublicKey) []byte {
+	t.Helper()
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
 }
 
 // releaseSums is checksums.txt as release.yml writes it for exe and tag.
@@ -307,16 +332,127 @@ func TestUpdateChecksumMismatchKeepsExe(t *testing.T) {
 	}
 }
 
-// The committed release-ed25519.pub must parse to the release key. A file
-// that does not parse would make every build refuse every update.
-func TestEmbeddedReleaseKey(t *testing.T) {
-	const want = "K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc="
-	key := parseReleaseKey(releasePublicKeyPEM)
-	if got := base64.StdEncoding.EncodeToString(key); got != want {
-		t.Fatalf("embedded release key is %q, want %q", got, want)
+// The fingerprints of the release keys: the raw 32-byte public key in base64.
+// They are written here a second time on purpose. A key file that changes
+// without a change here fails the test below. The llm-memory-api repository
+// has the same two keys.
+//
+// The maintainer makes the backup key and nobody else sees its private half.
+// Take its fingerprint from the maintainer, not from the key file.
+const (
+	signingKeyFingerprint = "K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc="
+	backupKeyFingerprint  = "ewkcNYKazqLkemunSTVSHL5ESd857a2zEesBQeS+nRM="
+)
+
+// This is the release check: CI and release.yml run it, so nothing merges or
+// ships while a key file is damaged, holds a placeholder or a test key, is
+// not the key named above, or is not named here at all. It also checks that
+// the README gives each file the same fingerprint.
+func TestReleaseKeysAreTheRealOnes(t *testing.T) {
+	want := map[string]string{
+		"release-ed25519.pub":        signingKeyFingerprint,
+		"release-ed25519-backup.pub": backupKeyFingerprint,
 	}
-	if !bytes.Equal(releaseVerifyKey, key) {
-		t.Fatal("releaseVerifyKey is not the embedded key")
+	readme := readFile(t, "README.md")
+	entries, err := releaseKeyFiles.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != len(want) || len(releaseVerifyKeys) != len(want) {
+		t.Errorf("%d key files and %d trusted keys, want %d", len(entries), len(releaseVerifyKeys), len(want))
+	}
+	seen := map[string]bool{}
+	for _, entry := range entries {
+		name := entry.Name()
+		fingerprint, known := want[name]
+		if !known {
+			t.Errorf("%s is trusted, but this test does not name it", name)
+			continue
+		}
+		if fingerprint == "" {
+			t.Errorf("%s: the real key is not in yet. Put its public half in the file, and the fingerprint the maintainer gives in this test and the README", name)
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(fingerprint)
+		if err != nil || len(raw) != ed25519.PublicKeySize {
+			t.Errorf("%s: %q is not a fingerprint (32 bytes in base64)", name, fingerprint)
+			continue
+		}
+		if seen[fingerprint] {
+			t.Errorf("%s: the same key twice; the backup must be another key", name)
+		}
+		seen[fingerprint] = true
+		// The whole file is compared, not only the key in it, so nothing
+		// else can hide in a key file.
+		embedded, err := releaseKeyFiles.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if file := publicKeyPEM(t, raw); !bytes.Equal(embedded, file) {
+			t.Errorf("%s does not hold the key %s; it must be exactly:\n%s", name, fingerprint, file)
+		}
+		if row := "| `" + name + "` | `" + fingerprint + "` |"; !strings.Contains(readme, row) {
+			t.Errorf("README.md has no table row with %s", row)
+		}
+		if n := strings.Count(readme, "| `"+name+"` |"); n != 1 {
+			t.Errorf("README.md has %d table rows for %s, want 1", n, name)
+		}
+	}
+}
+
+// The backup key is as good as the signing key: this is the release that
+// replaces a lost or stolen signing key.
+func TestUpdateInstallSignedByBackupKey(t *testing.T) {
+	setVersion(t, "1.0.0")
+	_, backup := testReleaseKeys(t)
+	sums := releaseSums("v1.1.0", []byte("new exe"))
+	fakeRelease(t, "v1.1.0", []byte("new exe"), sums, ed25519.Sign(backup, []byte(sums)))
+	u := testUpdater(t)
+	if err := u.check(); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.install(); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, u.exe); got != "new exe" {
+		t.Fatalf("exe holds %q", got)
+	}
+}
+
+// One key file that is not a key trusts nobody and does not stop the good
+// key next to it.
+func TestOneUnusableKeyFile(t *testing.T) {
+	goodPub, good, _ := ed25519.GenerateKey(rand.Reader)
+	_, other, _ := ed25519.GenerateKey(rand.Reader)
+	goodPEM := publicKeyPEM(t, goodPub)
+	sums := []byte(releaseSums("v1.1.0", []byte("new exe")))
+	cases := map[string][]byte{
+		"empty":       {},
+		"placeholder": []byte("NOT A KEY. The backup key goes here.\n"),
+		"truncated":   goodPEM[:len(goodPEM)/2],
+		"changed":     bytes.Replace(goodPEM, []byte("MCow"), []byte("MCox"), 1),
+	}
+	old := releaseVerifyKeys
+	t.Cleanup(func() { releaseVerifyKeys = old })
+	for name, bad := range cases {
+		t.Run(name, func(t *testing.T) {
+			for _, files := range [][][]byte{{bad, goodPEM}, {goodPEM, bad}} {
+				releaseVerifyKeys = parseReleaseKeys(files...)
+				if len(releaseVerifyKeys) != 1 {
+					t.Fatalf("%d keys trusted, want 1", len(releaseVerifyKeys))
+				}
+				if err := verifyChecksumsSignature(sums, ed25519.Sign(good, sums)); err != nil {
+					t.Errorf("the good key is refused: %v", err)
+				}
+				if err := verifyChecksumsSignature(sums, ed25519.Sign(other, sums)); err == nil {
+					t.Error("an unknown key is accepted")
+				}
+			}
+			releaseVerifyKeys = parseReleaseKeys(bad, bad)
+			if err := verifyChecksumsSignature(sums, ed25519.Sign(good, sums)); err == nil {
+				t.Error("a build with no usable key accepts a signature")
+			}
+		})
 	}
 }
 
@@ -351,6 +487,9 @@ func TestUpdateBadSignatureKeepsExe(t *testing.T) {
 	sums := releaseSums("v1.1.0", newExe)
 	evilExe := []byte("evil exe")
 	evilSums := releaseSums("v1.1.0", evilExe)
+	// backup is the backup key of the case that runs, set before its release
+	// function is called.
+	var backup ed25519.PrivateKey
 	cases := []struct {
 		name string
 		// release returns the checksums.txt and checksums.txt.sig to serve.
@@ -365,6 +504,11 @@ func TestUpdateBadSignatureKeepsExe(t *testing.T) {
 		{"tampered signature", func(k ed25519.PrivateKey) (string, []byte) {
 			sig := ed25519.Sign(k, []byte(sums))
 			sig[10] ^= 1
+			return sums, sig
+		}, "does not verify"},
+		{"tampered backup signature", func(ed25519.PrivateKey) (string, []byte) {
+			sig := ed25519.Sign(backup, []byte(sums))
+			sig[40] ^= 1
 			return sums, sig
 		}, "does not verify"},
 		{"truncated signature", func(k ed25519.PrivateKey) (string, []byte) {
@@ -382,6 +526,9 @@ func TestUpdateBadSignatureKeepsExe(t *testing.T) {
 		{"checksums changed after signing", func(k ed25519.PrivateKey) (string, []byte) {
 			return evilSums, ed25519.Sign(k, []byte(sums))
 		}, "does not verify"},
+		{"signature of another release, by the backup key", func(ed25519.PrivateKey) (string, []byte) {
+			return sums, ed25519.Sign(backup, []byte(releaseSums("v1.0.9", newExe)))
+		}, "does not verify"},
 		{"one byte added to checksums", func(k ed25519.PrivateKey) (string, []byte) {
 			return sums + "\n", ed25519.Sign(k, []byte(sums))
 		}, "does not verify"},
@@ -389,7 +536,8 @@ func TestUpdateBadSignatureKeepsExe(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			setVersion(t, "1.0.0")
-			trusted := testSigningKey(t)
+			var trusted ed25519.PrivateKey
+			trusted, backup = testReleaseKeys(t)
 			served, sig := c.release(trusted)
 			// The served exe always matches the served checksums.txt, so
 			// only the signature can refuse the release.
@@ -455,12 +603,12 @@ func TestUpdateReleaseHeader(t *testing.T) {
 	}
 }
 
-// A build whose embedded key does not parse refuses every release instead of
+// A build with no embedded key that parses refuses every release instead of
 // panicking.
 func TestUpdateWithoutReleaseKeyRefuses(t *testing.T) {
 	setVersion(t, "1.0.0")
 	signedRelease(t, "v1.1.0", []byte("new exe"))
-	releaseVerifyKey = nil // signedRelease's cleanup puts the real key back
+	releaseVerifyKeys = nil // signedRelease's cleanup puts the real keys back
 	u := testUpdater(t)
 	if err := u.check(); err != nil {
 		t.Fatal(err)

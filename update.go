@@ -5,7 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
-	_ "embed"
+	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -47,7 +47,7 @@ const (
 
 	// updateSignatureAsset is the Ed25519 signature over the exact bytes of
 	// checksums.txt, 64 raw bytes. The release workflow does not make it: the
-	// maintainer adds it with scripts/sign-release.sh, using a private key
+	// maintainer adds it with scripts/sign-release.sh, using a release key
 	// that GitHub never has, and only then publishes the release.
 	updateSignatureAsset = "checksums.txt.sig"
 
@@ -65,20 +65,59 @@ const (
 // server. Production code never changes it.
 var updateAPIBase = "https://api.github.com"
 
-// releasePublicKeyPEM is the public half of the release signing key, the
-// file release-ed25519.pub in the repository. The go:embed line copies the
-// file into the exe at build time.
+// releaseKeyFiles holds the public halves of the release keys, each a PEM
+// file in the repository. The go:embed line copies every file that matches
+// the pattern into the exe at build time.
 //
-//go:embed release-ed25519.pub
-var releasePublicKeyPEM []byte
+//   - release-ed25519.pub is the signing key.
+//   - release-ed25519-backup.pub is the backup key. Its private half is kept
+//     apart from the signing key and signs only when that key is lost or
+//     stolen (README, "Change or replace a release key").
+//
+// scripts/sign-release.sh uses the same pattern, so the updater and the
+// script cannot disagree about which keys are trusted. A stray file with
+// such a name would be trusted too; TestReleaseKeysAreTheRealOnes names the
+// files that may be here.
+//
+//go:embed release-ed25519*.pub
+var releaseKeyFiles embed.FS
 
-// releaseVerifyKey checks checksums.txt.sig. It is a variable so the tests
-// can use a key that they make themselves. Production code never changes it.
-var releaseVerifyKey = parseReleaseKey(releasePublicKeyPEM)
+// releaseVerifyKeys is the trust set: checksums.txt.sig by any one of these
+// keys is accepted. It is fixed when the exe is built; no flag, setting or
+// file on disk adds a key. It is a variable so the tests can use keys that
+// they make themselves. Production code never changes it.
+var releaseVerifyKeys = parseReleaseKeys(embeddedKeyFiles()...)
+
+// embeddedKeyFiles returns the bytes of each embedded key file. Reading an
+// embedded file cannot fail in practice; if it did, the key would be missing
+// from the set, so nothing extra is trusted.
+func embeddedKeyFiles() [][]byte {
+	var files [][]byte
+	entries, _ := releaseKeyFiles.ReadDir(".")
+	for _, entry := range entries {
+		if data, err := releaseKeyFiles.ReadFile(entry.Name()); err == nil {
+			files = append(files, data)
+		}
+	}
+	return files
+}
+
+// parseReleaseKeys returns the keys that parse. A file that does not parse
+// is never trusted, but it does not stop the other key: a devsync that
+// refused everything because of one damaged file could not be repaired by an
+// update. TestReleaseKeysAreTheRealOnes stops such a file before it ships.
+func parseReleaseKeys(files ...[]byte) []ed25519.PublicKey {
+	var keys []ed25519.PublicKey
+	for _, data := range files {
+		if key := parseReleaseKey(data); key != nil {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
 
 // parseReleaseKey reads a PEM "PUBLIC KEY" block that holds an Ed25519 key.
-// It returns nil for anything else; verifyChecksumsSignature then refuses
-// every release, and TestEmbeddedReleaseKey fails.
+// It returns nil for anything else.
 func parseReleaseKey(data []byte) ed25519.PublicKey {
 	block, _ := pem.Decode(data)
 	if block == nil || block.Type != "PUBLIC KEY" {
@@ -475,23 +514,23 @@ func fetchSmallFile(client *http.Client, url, name string, max int64) ([]byte, e
 }
 
 // verifyChecksumsSignature checks sig (checksums.txt.sig) against the exact
-// bytes of checksums.txt. This is what ties a release to the maintainer: a
-// release workflow, or anyone else with write access to the repository, can
-// publish a checksums.txt, but only the holder of the private key can make a
-// signature over it that verifies.
+// bytes of checksums.txt, with each release key. This is what ties a release
+// to the maintainer: a release workflow, or anyone else with write access to
+// the repository, can publish a checksums.txt, but only the holder of a
+// release key's private half can make a signature over it that verifies.
 func verifyChecksumsSignature(checksums, sig []byte) error {
-	key := releaseVerifyKey
-	// ed25519.Verify panics on a key of the wrong length.
-	if len(key) != ed25519.PublicKeySize {
+	if len(releaseVerifyKeys) == 0 {
 		return errors.New("this build has no valid release key, so it cannot check a signature")
 	}
 	if len(sig) != ed25519.SignatureSize {
 		return fmt.Errorf("%s is %d bytes, not %d", updateSignatureAsset, len(sig), ed25519.SignatureSize)
 	}
-	if !ed25519.Verify(key, checksums, sig) {
-		return fmt.Errorf("%s does not verify: %s is not signed with the release key", updateSignatureAsset, updateChecksumsAsset)
+	for _, key := range releaseVerifyKeys {
+		if ed25519.Verify(key, checksums, sig) {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf("%s does not verify: %s is not signed with a release key that this version trusts", updateSignatureAsset, updateChecksumsAsset)
 }
 
 // parseChecksums finds name in a checksums.txt body. Each entry is
