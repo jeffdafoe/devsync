@@ -22,14 +22,21 @@
 #      approved commit builds to, not for whatever the release workflow
 #      uploaded. It does not check the dependencies: a malicious module
 #      version already in go.sum goes into both builds, and they match;
+#      Before that build it checks the private key: it must be one of
+#      COMMIT's release keys (release-ed25519*.pub, which the updater has
+#      built in), and the latest published release must trust it too.
+#      Without the second check, a release could go out that no installed
+#      devsync accepts. Every key file of COMMIT must hold a real key, and
+#      there must be two or more, so that a release always has a backup;
 #   4. signs the exact bytes of checksums.txt with the Ed25519 private key
-#      in the file RELEASE_SIGNING_KEY names (pure Ed25519, 64 raw bytes),
-#      and verifies the signature with release-ed25519.pub, the public key
-#      that the updater has built in;
+#      in the file RELEASE_SIGNING_KEY names, the signing key or the backup
+#      key (pure Ed25519, 64 raw bytes), and verifies the signature with
+#      that key's public half;
 #   5. uploads checksums.txt.sig to the draft;
 #   6. reads the draft again right before publishing: still a draft, the
 #      same tag, exactly the three files, each the one checked above, and
-#      the tag on GitHub still points to COMMIT;
+#      the tag on GitHub still points to COMMIT. The latest published
+#      release must still be the one that the key was checked against;
 #   7. publishes the draft, as latest or, for a tag with a suffix such as
 #      v1.2.0-rc1, as a pre-release (never latest), and checks the published
 #      files once more.
@@ -73,9 +80,6 @@ KEY="${RELEASE_SIGNING_KEY:-}"
 [ -f "$KEY" ] && [ -r "$KEY" ] || die "RELEASE_SIGNING_KEY: no readable file at $KEY"
 
 REPO="${GH_REPO:-jeffdafoe/devsync}"
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PUB="$ROOT/release-ed25519.pub"
-[ -f "$PUB" ] || die "no public key at $PUB"
 
 for tool in gh git go openssl sha256sum cmp; do
     command -v "$tool" > /dev/null || die "$tool is not on PATH"
@@ -101,8 +105,36 @@ download() {
         die "cannot download $1"
 }
 
+# fingerprint prints the fingerprint of an Ed25519 key: its raw 32-byte
+# public key in base64, the form the README uses. The arguments name the key
+# for `openssl pkey`. Standard input and error stay connected, so openssl can
+# ask for a passphrase and say what is wrong. The base64 of the DER public key is a fixed 16
+# characters (they say "Ed25519") and then the fingerprint. Anything else,
+# such as an RSA key or a file that is not a key, fails.
+fingerprint() {
+    local der
+    der="$(openssl pkey "$@" -pubout -outform DER | base64 | tr -d '\r\n')" || return 1
+    [[ "$der" =~ ^MCowBQYDK2VwAyEA([A-Za-z0-9+/]{43}=)$ ]] || return 1
+    echo "${BASH_REMATCH[1]}"
+}
+
+# release_keys COMMIT DIR copies the release key files of COMMIT into DIR and
+# prints "<fingerprint> <file name>" for each; "unusable <file name>" is a
+# file that holds no Ed25519 public key.
+release_keys() {
+    local name print
+    mkdir "$2" || return 1
+    git -C "$WORK/src" ls-tree --name-only "$1" > "$2/list" || return 1
+    while read -r name; do
+        [[ "$name" == release-ed25519*.pub ]] || continue
+        git -C "$WORK/src" show "$1:$name" > "$2/$name" </dev/null || return 1
+        print="$(fingerprint -pubin -in "$2/$name" </dev/null 2>/dev/null)" || print=unusable
+        echo "$print $name"
+    done < "$2/list"
+}
+
 # verify CHECKSUMS SIG checks SIG against the exact bytes of CHECKSUMS with
-# the committed public key.
+# PUB, the public half of the key that signs.
 verify() {
     local size
     size="$(wc -c < "$2")"
@@ -129,6 +161,18 @@ tag_commit() {
         peeled="$(printf '%s\n' "$refs" | sed -n "s#^\([0-9a-f]*\)\trefs/tags/$TAG\$#\1#p")"
     fi
     echo "$peeled"
+}
+
+# latest_release prints the tag of the latest published release, or nothing
+# when there is none.
+latest_release() {
+    local latest
+    if latest="$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2> "$WORK/latest.err")"; then
+        echo "$latest"
+    elif ! grep 'HTTP 404' "$WORK/latest.err" > /dev/null; then
+        cat "$WORK/latest.err" >&2
+        return 1
+    fi
 }
 
 # compare_with_release WANT_DRAFT DIR checks that release ID is still for TAG
@@ -203,6 +247,49 @@ git -C "$WORK/src" rev-list --first-parent refs/remotes/origin/main | grep -x -F
 git -C "$WORK/src" -c advice.detachedHead=false checkout --quiet --detach "$APPROVED" ||
     die "cannot check out $APPROVED"
 
+# The keys built into COMMIT's exe, and which of them signs.
+trusted="$(release_keys "$APPROVED" "$WORK/keys")" || die "cannot read the release keys of $APPROVED"
+[ -n "$trusted" ] || die "$APPROVED has no release keys"
+echo "Release keys built into $TAG:"
+echo "$trusted"
+if grep '^unusable ' <<< "$trusted" > /dev/null; then
+    die "a release key file of $APPROVED does not hold an Ed25519 public key; its exe would miss that key"
+fi
+[ "$(cut -d' ' -f1 <<< "$trusted" | sort -u | wc -l)" -ge 2 ] ||
+    die "$APPROVED has fewer than two different release keys; a lost key could then not be replaced"
+SIGNER="$(fingerprint -in "$KEY")" ||
+    die "RELEASE_SIGNING_KEY does not hold an Ed25519 private key that openssl can read: $KEY"
+SIGNER_FILE="$(awk -v f="$SIGNER" '$1 == f { print $2; exit }' <<< "$trusted")"
+[ -n "$SIGNER_FILE" ] || die "RELEASE_SIGNING_KEY is not a release key of $APPROVED; its fingerprint is $SIGNER"
+PUB="$WORK/keys/$SIGNER_FILE"
+echo "Signing with $SIGNER_FILE, fingerprint $SIGNER"
+
+# The devsync that will read this release is an earlier one, and trusts the
+# keys built into that. (A pre-release has to pass too, although no devsync
+# updates to it.) HAND_INSTALL_RELEASE=<tag> lets this one tag through when no
+# key that devsync trusts is left, and each user has to download the exe by
+# hand (README, "Both keys are lost").
+LATEST="$(latest_release)" || die "cannot read the latest release of $REPO"
+if [ -z "$LATEST" ]; then
+    echo "$REPO has no published release, so there is no devsync to compare the key with."
+else
+    git -C "$WORK/src" fetch --quiet origin "+refs/tags/$LATEST:refs/tags/$LATEST" ||
+        die "cannot fetch $LATEST, the latest release"
+    installed="$(release_keys "refs/tags/$LATEST" "$WORK/latest-keys")" ||
+        die "cannot read the release keys of $LATEST"
+    if [ -z "$installed" ]; then
+        echo "$LATEST, the latest release, has no release keys, so it checks no signature."
+    elif grep -F "$SIGNER " <<< "$installed" > /dev/null; then
+        echo "$LATEST, the latest release, trusts this key."
+    else
+        echo "Release keys built into $LATEST, the latest release:" >&2
+        echo "$installed" >&2
+        [ "${HAND_INSTALL_RELEASE:-}" = "$TAG" ] ||
+            die "devsync $LATEST does not trust $SIGNER_FILE, so it would refuse this release; sign it with a key it has"
+        echo "WARNING: devsync $LATEST does not trust $SIGNER_FILE. It refuses $TAG, and needs an install by hand." >&2
+    fi
+fi
+
 # Build it here. Keep this the same as the Build step of release.yml. The
 # environment is set so that nothing from the signer's own Go settings
 # changes the exe. core.autocrlf=false keeps the checkout LF, as release.yml
@@ -222,8 +309,7 @@ built="$(sha256 "$WORK/built.exe")"
     die "the exe built here from $TAG ($built, $toolchain) is not the release's ($listed)"
 echo "The exe built here from $TAG is the release's exe ($toolchain)."
 
-# 4. Sign, and check the signature before it goes anywhere: a key that does
-# not match the updater's public key would make a release nobody can install.
+# 4. Sign, and check the signature before it goes anywhere.
 openssl pkeyutl -sign -inkey "$KEY" -rawin -in "$WORK/checksums.txt" -out "$WORK/checksums.txt.sig" ||
     die "signing failed"
 verify "$WORK/checksums.txt" "$WORK/checksums.txt.sig"
@@ -246,6 +332,10 @@ gh api -X POST "${upload_url%%\{*}?name=checksums.txt.sig" \
 
 # 6. The draft as it is now, right before publishing.
 compare_with_release true "$WORK/before"
+# The key was compared with the latest release of that moment.
+latest_now="$(latest_release)" || die "cannot read the latest release of $REPO again"
+[ "$latest_now" = "$LATEST" ] ||
+    die "another release was published while this one was signed; run the script again"
 echo "The draft has the three checked files."
 
 # A failed call does not show that GitHub did not apply it.
@@ -272,4 +362,5 @@ die() {
     exit 1
 }
 compare_with_release false "$WORK/after"
-echo "Published $TAG: https://github.com/$REPO/releases/tag/$TAG"
+echo "Published $TAG, signed with $SIGNER_FILE, fingerprint $SIGNER:"
+echo "https://github.com/$REPO/releases/tag/$TAG"

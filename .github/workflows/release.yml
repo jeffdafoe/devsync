@@ -6,7 +6,7 @@ name: Release
 # This workflow does not publish. The maintainer signs checksums.txt with a
 # key that GitHub never has, uploads checksums.txt.sig and publishes the
 # release with scripts/sign-release.sh. The updater installs only a release
-# whose signature verifies with release-ed25519.pub, so a release made by
+# whose signature verifies with a release key (release-ed25519*.pub), so a release made by
 # this workflow alone, or by anyone else with write access, updates nobody.
 # Immutable releases are on: a published release takes no new file, so the
 # signature has to go on while the release is a draft.
