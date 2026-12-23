@@ -151,7 +151,7 @@ of this repository:
 | Key | File | Fingerprint |
 |---|---|---|
 | Signing key: signs every release | `release-ed25519.pub` | `K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc=` |
-| Backup key: signs only when the signing key is lost or stolen | `release-ed25519-backup.pub` | not made yet |
+| Backup key: signs only when the signing key is lost or stolen | `release-ed25519-backup.pub` | `ewkcNYKazqLkemunSTVSHL5ESd857a2zEesBQeS+nRM=` |
 
 A release signed with either key is accepted.
 [llm-memory-api](https://github.com/jeffdafoe/llm-memory-api) has the same two
