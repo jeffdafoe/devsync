@@ -10,6 +10,17 @@ updates:
     # release has to be found and withdrawn. Security updates do not wait.
     cooldown:
       default-days: 7
+    # One group keeps a week's minor and patch updates in one PR. A merge that
+    # changes the exe also starts a draft release, so one PR means one draft to
+    # sign. A major update stays out of the group, because it waits for a
+    # person and would hold the rest.
+    groups:
+      go:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
 
   - package-ecosystem: github-actions
     directory: /
