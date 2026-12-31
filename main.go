@@ -58,17 +58,23 @@ func main() {
 		}
 	}
 
-	w := webview2.NewWithOptions(webview2.WebViewOptions{
-		AutoFocus: true,
-		DataPath:  filepath.Join(os.Getenv("LOCALAPPDATA"), "devsync"),
-		WindowOptions: webview2.WindowOptions{
-			Title:  title,
-			Width:  760,
-			Height: 580,
-			Center: true,
-			// Resource ID from winres/devsync.rc.
-			IconId: 1,
-		},
+	placePath := placeFile(configPath)
+	place := loadPlace(placePath)
+	var w webview2.WebView
+	openAt(place, webviewClass, func() {
+		w = webview2.NewWithOptions(webview2.WebViewOptions{
+			AutoFocus: true,
+			DataPath:  filepath.Join(os.Getenv("LOCALAPPDATA"), "devsync"),
+			// The size and Center are for a start without a saved place.
+			WindowOptions: webview2.WindowOptions{
+				Title:  title,
+				Width:  760,
+				Height: 580,
+				Center: true,
+				// Resource ID from winres/devsync.rc.
+				IconId: 1,
+			},
+		})
 	})
 	if w == nil {
 		showWarning("devsync", "Cannot open the window. The WebView2 runtime is missing or failed to start.")
@@ -78,7 +84,11 @@ func main() {
 
 	app := newApp(cfg)
 	app.hwnd = uintptr(w.Window())
-	ui := &ui{w: w, app: app, exe: exe, configPath: configPath, setup: setup}
+	if place != nil && place.Maximized {
+		maximizeWindow(app.hwnd)
+	}
+	savePlaceOnClose(placePath, app.hwnd)
+	ui := &ui{w: w, app: app, exe: exe, configPath: configPath, placePath: placePath, setup: setup}
 	ui.upd = &updater{exe: exe, log: app.addLog}
 	if setup && !errors.Is(problem, errNoConfig) {
 		ui.problem = problem.Error()
@@ -146,7 +156,6 @@ func closeWarning(title string) {
 	c, _ := windows.UTF16PtrFromString(title)
 	h, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(c)))
 	if h != 0 {
-		const wmClose = 0x0010
 		procPostMessageW.Call(h, wmClose, 0, 0)
 	}
 }
@@ -157,6 +166,7 @@ type ui struct {
 	upd        *updater
 	exe        string
 	configPath string
+	placePath  string
 	// setup is true when the window shows only Settings; problem is what is
 	// wrong with the config file, or "" on the first run.
 	setup   bool
@@ -325,6 +335,10 @@ func (u *ui) saveSettings(raw string) string {
 // restart starts a new devsync process and closes this one. The new process
 // waits for this one's instance lock (--restart).
 func (u *ui) restart() error {
+	// Before the start, so that the new process finds the file. Terminate
+	// below ends the loop without a WM_CLOSE. When the save fails, the new
+	// window opens where the last one closed, which is no reason to stop.
+	_ = savePlace(u.placePath, u.app.hwnd)
 	if err := exec.Command(u.exe, "--restart").Start(); err != nil {
 		return err
 	}
