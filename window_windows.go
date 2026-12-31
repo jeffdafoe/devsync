@@ -19,6 +19,7 @@ var (
 	procGetMonitorInfoW     = user32.NewProc("GetMonitorInfoW")
 	procGetWindowPlacement  = user32.NewProc("GetWindowPlacement")
 	procGetWindowRect       = user32.NewProc("GetWindowRect")
+	procIsIconic            = user32.NewProc("IsIconic")
 	procMonitorFromRect     = user32.NewProc("MonitorFromRect")
 	procMonitorFromWindow   = user32.NewProc("MonitorFromWindow")
 	procSetWindowLongPtrW   = user32.NewProc("SetWindowLongPtrW")
@@ -47,6 +48,9 @@ const (
 
 	minWindowWidth  = 200
 	minWindowHeight = 100
+
+	// Windows keeps screen coordinates within 16 bits.
+	maxCoordinate = 1 << 15
 )
 
 // windowPlace is where the window was, in screen coordinates. A maximized
@@ -57,6 +61,9 @@ type windowPlace struct {
 	Width     int32 `json:"width"`
 	Height    int32 `json:"height"`
 	Maximized bool  `json:"maximized"`
+	// Work is the work area of the monitor at that time. When it is another
+	// one at the next start, the place may not fit any more.
+	Work windows.Rect `json:"work"`
 }
 
 // placeFile gives each devsync.json its own file, because two copies of
@@ -76,6 +83,11 @@ func loadPlace(file string) *windowPlace {
 	p := &windowPlace{}
 	if json.Unmarshal(raw, p) != nil || p.Width < minWindowWidth || p.Height < minWindowHeight {
 		return nil
+	}
+	for _, v := range []int32{p.X, p.Y, p.Width, p.Height} {
+		if v < -maxCoordinate || v > maxCoordinate {
+			return nil
+		}
 	}
 	return p
 }
@@ -118,7 +130,7 @@ func readPlace(hwnd uintptr) (*windowPlace, error) {
 		if r, _, err := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc))); r == 0 {
 			return nil, err
 		}
-		return placeFromRect(rc), nil
+		return placeFromRect(rc).withWork()
 	}
 
 	mon, _, _ := procMonitorFromWindow.Call(hwnd, monitorDefaultNearest)
@@ -132,20 +144,39 @@ func readPlace(hwnd uintptr) (*windowPlace, error) {
 	// right than the monitor when a taskbar is at its top or left.
 	p.X += info.work.Left - info.monitor.Left
 	p.Y += info.work.Top - info.monitor.Top
-	// The window opens maximized on the monitor that holds this place, so it
-	// must be on the monitor that the window is on now.
-	if from := monitorOf(p); from != mon {
+	// Windows maximizes on the monitor that holds most of this place, so that
+	// must be the monitor that the window is on now.
+	if from := monitorOf(p.rect()); from != mon {
 		if old, err := getMonitorInfo(from); err == nil {
 			p.X += info.work.Left - old.work.Left
 			p.Y += info.work.Top - old.work.Top
 		}
 		p.fit(info.work)
 	}
-	return p, nil
+	return p.withWork()
 }
 
 func placeFromRect(rc windows.Rect) *windowPlace {
 	return &windowPlace{X: rc.Left, Y: rc.Top, Width: rc.Right - rc.Left, Height: rc.Bottom - rc.Top}
+}
+
+func (p *windowPlace) rect() windows.Rect {
+	return windows.Rect{Left: p.X, Top: p.Y, Right: p.X + p.Width, Bottom: p.Y + p.Height}
+}
+
+func (p *windowPlace) titleBar() windows.Rect {
+	rc := p.rect()
+	rc.Bottom = rc.Top + titleBarHeight
+	return rc
+}
+
+func (p *windowPlace) withWork() (*windowPlace, error) {
+	info, err := getMonitorInfo(monitorOf(p.titleBar()))
+	if err != nil {
+		return nil, err
+	}
+	p.Work = info.work
+	return p, nil
 }
 
 // monitorInfo is MONITORINFO. work is the monitor without the taskbar.
@@ -165,20 +196,21 @@ func getMonitorInfo(mon uintptr) (*monitorInfo, error) {
 	return info, nil
 }
 
-// monitorOf returns the monitor that holds the title bar, or the nearest one
-// when no monitor does.
-func monitorOf(p *windowPlace) uintptr {
-	title := windows.Rect{Left: p.X, Top: p.Y, Right: p.X + p.Width, Bottom: p.Y + titleBarHeight}
-	mon, _, _ := procMonitorFromRect.Call(uintptr(unsafe.Pointer(&title)), monitorDefaultNearest)
+// monitorOf returns the monitor that holds the largest part of rc, or the
+// nearest one when no monitor holds any.
+func monitorOf(rc windows.Rect) uintptr {
+	mon, _, _ := procMonitorFromRect.Call(uintptr(unsafe.Pointer(&rc)), monitorDefaultNearest)
 	return mon
 }
 
-// fit moves the window inside work when its title bar cannot be reached there,
-// for example because its monitor is gone. Otherwise the place stays exact: a
-// window may hang over an edge, and a snapped one always does by a few pixels.
+// fit moves the window inside work, the work area of the monitor to open on,
+// when that is not the one it was saved with (the monitor is gone, or has
+// another resolution) or when the title bar cannot be reached. Otherwise the
+// place stays exact: a window may hang over an edge, and a snapped one always
+// does by a few pixels.
 func (p *windowPlace) fit(work windows.Rect) {
 	visible := min(p.X+p.Width, work.Right) - max(p.X, work.Left)
-	if visible >= titleBarVisible && p.Y >= work.Top && p.Y+titleBarHeight <= work.Bottom {
+	if work == p.Work && visible >= titleBarVisible && p.Y >= work.Top && p.Y+titleBarHeight <= work.Bottom {
 		return
 	}
 	p.Width = min(p.Width, work.Right-work.Left)
@@ -222,11 +254,11 @@ func openAt(p *windowPlace, class string, create func()) {
 		create()
 		return
 	}
-	if info, err := getMonitorInfo(monitorOf(p)); err == nil {
+	if info, err := getMonitorInfo(monitorOf(p.titleBar())); err == nil {
 		p.fit(info.work)
 	}
 	done := false
-	hookProc := windows.NewCallback(func(code int, wParam, lParam uintptr) uintptr {
+	hookProc := windows.NewCallback(func(code int32, wParam, lParam uintptr) uintptr {
 		if code == hcbtCreateWnd && !done {
 			// Reads lParam as a pointer in the way that go vet accepts.
 			cs := (*(**cbtCreateWnd)(unsafe.Pointer(&lParam))).create
@@ -254,6 +286,10 @@ func isClass(class uintptr, want string) bool {
 }
 
 func maximizeWindow(hwnd uintptr) {
+	// Started minimized, from a shortcut that says so: leave it there.
+	if r, _, _ := procIsIconic.Call(hwnd); r != 0 {
+		return
+	}
 	procShowWindow.Call(hwnd, swShowMaximized)
 }
 

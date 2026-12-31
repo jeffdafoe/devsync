@@ -15,23 +15,27 @@ func TestPlaceFit(t *testing.T) {
 	// taskbar at the bottom.
 	primary := windows.Rect{Left: 0, Top: 0, Right: 1920, Bottom: 1040}
 	left := windows.Rect{Left: -1920, Top: 200, Right: 0, Bottom: 1240}
+	small := windows.Rect{Left: 0, Top: 0, Right: 1280, Bottom: 680}
+	// Each place was saved with the work area saved, and opens with work.
 	cases := []struct {
-		name string
-		in   windowPlace
-		work windows.Rect
-		want windowPlace
+		name        string
+		in          windowPlace
+		saved, work windows.Rect
+		want        windowPlace
 	}{
-		{"inside", windowPlace{X: -1500, Y: 300, Width: 760, Height: 580}, left, windowPlace{X: -1500, Y: 300, Width: 760, Height: 580}},
-		{"snapped to the left edge", windowPlace{X: -1927, Y: 200, Width: 974, Height: 1047}, left, windowPlace{X: -1927, Y: 200, Width: 974, Height: 1047}},
-		{"hangs over the right edge", windowPlace{X: 1700, Y: 100, Width: 760, Height: 580}, primary, windowPlace{X: 1700, Y: 100, Width: 760, Height: 580}},
-		{"monitor on the left is gone", windowPlace{X: -1500, Y: 300, Width: 760, Height: 580}, primary, windowPlace{X: 0, Y: 300, Width: 760, Height: 580}},
-		{"monitor below is gone", windowPlace{X: 300, Y: 1500, Width: 760, Height: 580}, primary, windowPlace{X: 300, Y: 460, Width: 760, Height: 580}},
-		{"title bar above the screen", windowPlace{X: 300, Y: -200, Width: 760, Height: 580}, primary, windowPlace{X: 300, Y: 0, Width: 760, Height: 580}},
-		{"too little of the title bar", windowPlace{X: 1880, Y: 100, Width: 760, Height: 580}, primary, windowPlace{X: 1160, Y: 100, Width: 760, Height: 580}},
-		{"larger than the monitor", windowPlace{X: 3000, Y: 100, Width: 2500, Height: 1400, Maximized: true}, primary, windowPlace{X: 0, Y: 0, Width: 1920, Height: 1040, Maximized: true}},
+		{"inside", windowPlace{X: -1500, Y: 300, Width: 760, Height: 580}, left, left, windowPlace{X: -1500, Y: 300, Width: 760, Height: 580}},
+		{"snapped to the left edge", windowPlace{X: -1927, Y: 200, Width: 974, Height: 1047}, left, left, windowPlace{X: -1927, Y: 200, Width: 974, Height: 1047}},
+		{"hangs over the right edge", windowPlace{X: 1700, Y: 100, Width: 760, Height: 580}, primary, primary, windowPlace{X: 1700, Y: 100, Width: 760, Height: 580}},
+		{"title bar above the screen", windowPlace{X: 300, Y: -200, Width: 760, Height: 580}, primary, primary, windowPlace{X: 300, Y: 0, Width: 760, Height: 580}},
+		{"too little of the title bar", windowPlace{X: 1880, Y: 100, Width: 760, Height: 580}, primary, primary, windowPlace{X: 1160, Y: 100, Width: 760, Height: 580}},
+		{"monitor on the left is gone", windowPlace{X: -1500, Y: 300, Width: 760, Height: 580}, left, primary, windowPlace{X: 0, Y: 300, Width: 760, Height: 580}},
+		{"lower resolution, inside", windowPlace{X: 100, Y: 50, Width: 760, Height: 580}, primary, small, windowPlace{X: 100, Y: 50, Width: 760, Height: 580}},
+		{"lower resolution, close button off the screen", windowPlace{X: 1100, Y: 100, Width: 760, Height: 580}, primary, small, windowPlace{X: 520, Y: 100, Width: 760, Height: 580}},
+		{"lower resolution, larger than the monitor", windowPlace{X: 0, Y: 0, Width: 1900, Height: 1000, Maximized: true}, primary, small, windowPlace{X: 0, Y: 0, Width: 1280, Height: 680, Maximized: true}},
 	}
 	for _, c := range cases {
 		got := c.in
+		got.Work, c.want.Work = c.saved, c.saved
 		got.fit(c.work)
 		if got != c.want {
 			t.Errorf("%s: got %+v, want %+v", c.name, got, c.want)
@@ -44,7 +48,7 @@ func TestLoadPlaceRejectsUnusableFiles(t *testing.T) {
 	if p := loadPlace(file); p != nil {
 		t.Errorf("no file: got %+v", p)
 	}
-	for _, raw := range []string{"", "{", `{"x":10,"y":10}`, `{"x":10,"y":10,"width":760,"height":0}`, `{"x":99999999999,"y":0,"width":760,"height":580}`} {
+	for _, raw := range []string{"", "{", `{"x":10,"y":10}`, `{"x":10,"y":10,"width":760,"height":0}`, `{"x":99999999999,"y":0,"width":760,"height":580}`, `{"x":2147483647,"y":0,"width":760,"height":580}`} {
 		if err := os.WriteFile(file, []byte(raw), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -88,8 +92,17 @@ func TestWindowReopensWhereItClosed(t *testing.T) {
 	send := user32.NewProc("SendMessageW")
 	file := filepath.Join(t.TempDir(), "devsync", "window.json")
 
+	// The work area depends on the machine.
+	same := func(p *windowPlace, want windowPlace) bool {
+		if p == nil || p.Work == (windows.Rect{}) {
+			return false
+		}
+		want.Work = p.Work
+		return *p == want
+	}
+
 	hwnd := open(nil)
-	if p, err := readPlace(hwnd); err != nil || *p != (windowPlace{X: 10, Y: 20, Width: 400, Height: 300}) {
+	if p, err := readPlace(hwnd); err != nil || !same(p, windowPlace{X: 10, Y: 20, Width: 400, Height: 300}) {
 		t.Fatalf("without a saved place: %+v, %v", p, err)
 	}
 	user32.NewProc("DestroyWindow").Call(hwnd)
@@ -97,7 +110,7 @@ func TestWindowReopensWhereItClosed(t *testing.T) {
 	want := windowPlace{X: 130, Y: 140, Width: 520, Height: 410}
 	in := want
 	hwnd = open(&in)
-	if p, err := readPlace(hwnd); err != nil || *p != want {
+	if p, err := readPlace(hwnd); err != nil || !same(p, want) {
 		t.Fatalf("with a saved place: %+v, %v", p, err)
 	}
 	savePlaceOnClose(file, hwnd)
@@ -107,7 +120,7 @@ func TestWindowReopensWhereItClosed(t *testing.T) {
 		t.Errorf("saved after a shutdown that was stopped: %+v", p)
 	}
 	send.Call(hwnd, wmClose, 0, 0)
-	if p := loadPlace(file); p == nil || *p != want {
+	if p := loadPlace(file); !same(p, want) {
 		t.Errorf("after close: got %+v, want %+v", p, want)
 	}
 	if r, _, _ := user32.NewProc("IsWindow").Call(hwnd); r != 0 {
