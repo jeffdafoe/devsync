@@ -126,4 +126,32 @@ func TestWindowReopensWhereItClosed(t *testing.T) {
 	if r, _, _ := user32.NewProc("IsWindow").Call(hwnd); r != 0 {
 		t.Error("the window's own procedure did not get WM_CLOSE")
 	}
+
+	// The next start, from the file.
+	hwnd = open(loadPlace(file))
+	if p, err := readPlace(hwnd); err != nil || !same(p, want) {
+		t.Errorf("reopened from the file: %+v, %v", p, err)
+	}
+
+	// A folder with the new file's name makes the write fail.
+	if err := os.Mkdir(file+".new", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	user32.NewProc("MoveWindow").Call(hwnd, 50, 60, 420, 310, 0)
+	if err := savePlace(file, hwnd); err == nil {
+		t.Error("the save did not fail")
+	}
+	if p := loadPlace(file); !same(p, want) {
+		t.Errorf("a failed save changed the file: %+v", p)
+	}
+	if err := os.Remove(file + ".new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePlace(file, hwnd); err != nil {
+		t.Error(err)
+	}
+	if p := loadPlace(file); !same(p, windowPlace{X: 50, Y: 60, Width: 420, Height: 310}) {
+		t.Errorf("the save did not replace the file: %+v", p)
+	}
+	user32.NewProc("DestroyWindow").Call(hwnd)
 }

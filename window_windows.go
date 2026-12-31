@@ -104,7 +104,12 @@ func savePlace(file string, hwnd uintptr) error {
 	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(file, raw, 0o644)
+	// Windows can end the process during a shutdown. A new file that then
+	// replaces the old one leaves the last good place when that happens.
+	if err := os.WriteFile(file+".new", raw, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(file+".new", file)
 }
 
 // windowPlacement is WINDOWPLACEMENT.
@@ -139,6 +144,8 @@ func readPlace(hwnd uintptr) (*windowPlace, error) {
 		return nil, err
 	}
 	p := placeFromRect(wp.normal)
+	// Microsoft documents flags as always zero here, but Windows 11 does set
+	// this one for a window that was minimized from maximized.
 	p.Maximized = wp.showCmd == swShowMaximized || wp.flags&wpfRestoreToMaximized != 0
 	// WINDOWPLACEMENT counts from the work area, which starts lower or further
 	// right than the monitor when a taskbar is at its top or left.
