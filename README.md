@@ -270,6 +270,11 @@ Later, the **Settings** button opens the same screen. If `devsync.json` has a
 value that no longer works (for example a local folder that is gone), devsync
 opens Settings at start and shows the problem.
 
+The window opens where you last closed it, on the same monitor. If that monitor
+is gone, it opens on one that is there. The place is in
+`%LOCALAPPDATA%\devsync\window-*.json`, one file for each `devsync.json`;
+delete it to open in the middle of the primary monitor again.
+
 ## How the sync works
 
 - **On start:** a full sync uploads each local file that is missing on the
