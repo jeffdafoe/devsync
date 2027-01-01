@@ -1,6 +1,7 @@
 module devsync
 
-go 1.26.2
+// crypto/mldsa (the updater) is new in Go 1.27.
+go 1.27.0
 
 toolchain go1.27.5
 

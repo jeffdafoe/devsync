@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"embed"
@@ -51,12 +52,20 @@ const (
 	// that GitHub never has, and only then publishes the release.
 	updateSignatureAsset = "checksums.txt.sig"
 
-	// maxChecksumsSize, maxSignatureSize and maxExeSize cap how much of each
-	// download is read. The real files are about 100 bytes, 64 bytes and
-	// about 10 MB.
-	maxChecksumsSize = 1 << 20
-	maxSignatureSize = 1 << 10
-	maxExeSize       = 200 << 20
+	// updateMLDSASignatureAsset is the second signature over the same bytes,
+	// by ML-DSA-87, designed to resist quantum attacks too: 4627 raw
+	// bytes, with an empty context string, as OpenSSL makes it. Both are
+	// required, so breaking one of the two algorithms is not enough. Versions
+	// from before it read only updateSignatureAsset, so each release keeps
+	// that one and they can still update.
+	updateMLDSASignatureAsset = "checksums.txt.mldsa.sig"
+
+	// These cap how much of each download is read. The real files are about
+	// 100 bytes, 64 bytes, 4627 bytes and about 10 MB.
+	maxChecksumsSize      = 1 << 20
+	maxSignatureSize      = 1 << 10
+	maxMLDSASignatureSize = 8 << 10
+	maxExeSize            = 200 << 20
 
 	updateCheckEvery = 24 * time.Hour
 )
@@ -67,34 +76,42 @@ var updateAPIBase = "https://api.github.com"
 
 // releaseKeyFiles holds the public halves of the release keys, each a PEM
 // file in the repository. The go:embed line copies every file that matches
-// the pattern into the exe at build time.
+// a pattern into the exe at build time.
 //
-//   - release-ed25519.pub is the signing key.
-//   - release-ed25519-backup.pub is the backup key. Its private half is kept
-//     apart from the signing key and signs only when that key is lost or
-//     stolen (README, "Change or replace a release key").
+//   - release-ed25519.pub and release-mldsa87.pub are the signing keys.
+//   - release-ed25519-backup.pub and release-mldsa87-backup.pub are the backup
+//     keys. Their private halves are kept apart from the signing keys and sign
+//     only when a signing key is lost or stolen (README, "Change or replace a
+//     release key").
 //
-// scripts/sign-release.sh uses the same pattern, so the updater and the
+// scripts/sign-release.sh uses the same patterns, so the updater and the
 // script cannot disagree about which keys are trusted. A stray file with
 // such a name would be trusted too; TestReleaseKeysAreTheRealOnes names the
 // files that may be here.
 //
-//go:embed release-ed25519*.pub
+//go:embed release-ed25519*.pub release-mldsa87*.pub
 var releaseKeyFiles embed.FS
 
-// releaseVerifyKeys is the trust set: checksums.txt.sig by any one of these
-// keys is accepted. It is fixed when the exe is built; no flag, setting or
-// file on disk adds a key. It is a variable so the tests can use keys that
-// they make themselves. Production code never changes it.
-var releaseVerifyKeys = parseReleaseKeys(embeddedKeyFiles()...)
+// releaseVerifyKeys and mldsaVerifyKeys are the trust sets: checksums.txt.sig
+// by any one of the first and checksums.txt.mldsa.sig by any one of the second
+// are accepted. They are fixed when the exe is built; no flag, setting or file
+// on disk adds a key. They are variables so the tests can use keys that they
+// make themselves. Production code never changes them.
+var (
+	releaseVerifyKeys = parseReleaseKeys(embeddedKeyFiles("release-ed25519")...)
+	mldsaVerifyKeys   = parseMLDSAReleaseKeys(embeddedKeyFiles("release-mldsa87")...)
+)
 
-// embeddedKeyFiles returns the bytes of each embedded key file. Reading an
-// embedded file cannot fail in practice; if it did, the key would be missing
-// from the set, so nothing extra is trusted.
-func embeddedKeyFiles() [][]byte {
+// embeddedKeyFiles returns the bytes of each embedded key file whose name
+// starts with prefix. Reading an embedded file cannot fail in practice; if it
+// did, the key would be missing from the set, so nothing extra is trusted.
+func embeddedKeyFiles(prefix string) [][]byte {
 	var files [][]byte
 	entries, _ := releaseKeyFiles.ReadDir(".")
 	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), prefix) {
+			continue
+		}
 		if data, err := releaseKeyFiles.ReadFile(entry.Name()); err == nil {
 			files = append(files, data)
 		}
@@ -116,9 +133,33 @@ func parseReleaseKeys(files ...[]byte) []ed25519.PublicKey {
 	return keys
 }
 
+// parseMLDSAReleaseKeys does the same for the ML-DSA-87 keys. The smaller
+// ML-DSA-44 and ML-DSA-65 have the same Go type, so the size is checked too.
+func parseMLDSAReleaseKeys(files ...[]byte) []*mldsa.PublicKey {
+	var keys []*mldsa.PublicKey
+	for _, data := range files {
+		if key, ok := parsePublicKey(data).(*mldsa.PublicKey); ok && key.Parameters() == mldsa.MLDSA87() {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
 // parseReleaseKey reads a PEM "PUBLIC KEY" block that holds an Ed25519 key.
 // It returns nil for anything else.
 func parseReleaseKey(data []byte) ed25519.PublicKey {
+	// A type assertion with ", ok" gives nil instead of a panic when the
+	// key is of another type (RSA, ECDSA).
+	pub, ok := parsePublicKey(data).(ed25519.PublicKey)
+	if !ok {
+		return nil
+	}
+	return pub
+}
+
+// parsePublicKey reads a PEM "PUBLIC KEY" block that holds any kind of key. It
+// returns nil for anything else.
+func parsePublicKey(data []byte) any {
 	block, _ := pem.Decode(data)
 	if block == nil || block.Type != "PUBLIC KEY" {
 		return nil
@@ -127,13 +168,7 @@ func parseReleaseKey(data []byte) ed25519.PublicKey {
 	if err != nil {
 		return nil
 	}
-	// A type assertion with ", ok" gives nil instead of a panic when the
-	// key is of another type (RSA, ECDSA).
-	pub, ok := key.(ed25519.PublicKey)
-	if !ok {
-		return nil
-	}
-	return pub
+	return key
 }
 
 // updateStatus is what the page shows. Available is the newer version, or ""
@@ -163,12 +198,13 @@ type updater struct {
 
 	// mu guards the fields below. The check runs on its own goroutine and
 	// the page reads the status every 250 ms from another one.
-	mu           sync.Mutex
-	status       updateStatus
-	tag          string
-	exeURL       string
-	checksumsURL string
-	signatureURL string
+	mu                sync.Mutex
+	status            updateStatus
+	tag               string
+	exeURL            string
+	checksumsURL      string
+	signatureURL      string
+	mldsaSignatureURL string
 }
 
 type githubRelease struct {
@@ -233,9 +269,12 @@ func (u *updater) check() error {
 		return fmt.Errorf("release %s does not have %s and %s", rel.TagName, updateExeAsset, updateChecksumsAsset)
 	}
 	signatureURL := findAsset(rel.Assets, updateSignatureAsset)
+	mldsaSignatureURL := findAsset(rel.Assets, updateMLDSASignatureAsset)
 	blocked := ""
 	if signatureURL == "" {
 		blocked = "It has no signature (" + updateSignatureAsset + "). devsync installs only signed releases."
+	} else if mldsaSignatureURL == "" {
+		blocked = "It has no second signature (" + updateMLDSASignatureAsset + "). devsync installs only releases with both."
 	}
 	u.mu.Lock()
 	isNew := u.status.Available != latest
@@ -245,10 +284,11 @@ func (u *updater) check() error {
 	u.exeURL = exeURL
 	u.checksumsURL = checksumsURL
 	u.signatureURL = signatureURL
+	u.mldsaSignatureURL = mldsaSignatureURL
 	u.mu.Unlock()
 	if isNew {
 		if blocked != "" {
-			u.log("warn", "Version %s is out but is not signed, so it is not installed (this is %s)", latest, Version)
+			u.log("warn", "Version %s is out but is not fully signed, so it is not installed (this is %s)", latest, Version)
 		} else {
 			u.log("info", "Version %s is available (this is %s)", latest, Version)
 		}
@@ -278,10 +318,11 @@ func (u *updater) install() error {
 	exeURL := u.exeURL
 	checksumsURL := u.checksumsURL
 	signatureURL := u.signatureURL
+	mldsaSignatureURL := u.mldsaSignatureURL
 	u.mu.Unlock()
 
 	u.log("info", "Downloading version %s", version)
-	err := downloadAndReplace(u.exe, tag, exeURL, checksumsURL, signatureURL)
+	err := downloadAndReplace(u.exe, tag, exeURL, checksumsURL, signatureURL, mldsaSignatureURL)
 
 	u.mu.Lock()
 	u.status.Installing = false
@@ -382,12 +423,12 @@ func parseVersion(v string) (nums [3]int, pre bool, ok bool) {
 // signature and its tag, downloads the new exe next to the running one,
 // checks the exe's SHA-256 against checksums.txt, and only then swaps the
 // two files.
-func downloadAndReplace(exe, tag, exeURL, checksumsURL, signatureURL string) error {
+func downloadAndReplace(exe, tag, exeURL, checksumsURL, signatureURL, mldsaSignatureURL string) error {
 	client := &http.Client{Timeout: 5 * time.Minute}
 
 	// The small files first: a release with a bad signature, a checksums.txt
 	// for another tag or no usable entry fails before the big download.
-	want, err := fetchExpectedDigest(client, tag, checksumsURL, signatureURL)
+	want, err := fetchExpectedDigest(client, tag, checksumsURL, signatureURL, mldsaSignatureURL)
 	if err != nil {
 		return err
 	}
@@ -448,12 +489,15 @@ func swapExe(exe, newPath string) error {
 	return nil
 }
 
-// fetchExpectedDigest downloads checksums.txt and checksums.txt.sig, checks
-// the signature over the exact bytes of checksums.txt and that checksums.txt
-// names tag, and only then returns the SHA-256 listed for devsync.exe.
-func fetchExpectedDigest(client *http.Client, tag, checksumsURL, signatureURL string) ([]byte, error) {
+// fetchExpectedDigest downloads checksums.txt and its two signatures, checks
+// both over the exact bytes of checksums.txt and that checksums.txt names tag,
+// and only then returns the SHA-256 listed for devsync.exe.
+func fetchExpectedDigest(client *http.Client, tag, checksumsURL, signatureURL, mldsaSignatureURL string) ([]byte, error) {
 	if signatureURL == "" {
 		return nil, fmt.Errorf("the release has no %s", updateSignatureAsset)
+	}
+	if mldsaSignatureURL == "" {
+		return nil, fmt.Errorf("the release has no %s", updateMLDSASignatureAsset)
 	}
 	body, err := fetchSmallFile(client, checksumsURL, updateChecksumsAsset, maxChecksumsSize)
 	if err != nil {
@@ -463,7 +507,14 @@ func fetchExpectedDigest(client *http.Client, tag, checksumsURL, signatureURL st
 	if err != nil {
 		return nil, err
 	}
+	mldsaSig, err := fetchSmallFile(client, mldsaSignatureURL, updateMLDSASignatureAsset, maxMLDSASignatureSize)
+	if err != nil {
+		return nil, err
+	}
 	if err := verifyChecksumsSignature(body, sig); err != nil {
+		return nil, err
+	}
+	if err := verifyChecksumsMLDSASignature(body, mldsaSig); err != nil {
 		return nil, err
 	}
 	if err := checkReleaseHeader(body, tag); err != nil {
@@ -531,6 +582,24 @@ func verifyChecksumsSignature(checksums, sig []byte) error {
 		}
 	}
 	return fmt.Errorf("%s does not verify: %s is not signed with a release key that this version trusts", updateSignatureAsset, updateChecksumsAsset)
+}
+
+// verifyChecksumsMLDSASignature does the same for checksums.txt.mldsa.sig and
+// the ML-DSA-87 release keys.
+func verifyChecksumsMLDSASignature(checksums, sig []byte) error {
+	if len(mldsaVerifyKeys) == 0 {
+		return errors.New("this build has no valid ML-DSA-87 release key, so it cannot check the second signature")
+	}
+	if want := mldsa.MLDSA87().SignatureSize(); len(sig) != want {
+		return fmt.Errorf("%s is %d bytes, not %d", updateMLDSASignatureAsset, len(sig), want)
+	}
+	for _, key := range mldsaVerifyKeys {
+		// nil options mean an empty context string, as OpenSSL signs.
+		if mldsa.Verify(key, checksums, sig, nil) == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s does not verify: %s is not signed with an ML-DSA-87 release key that this version trusts", updateMLDSASignatureAsset, updateChecksumsAsset)
 }
 
 // parseChecksums finds name in a checksums.txt body. Each entry is
