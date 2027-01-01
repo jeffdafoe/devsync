@@ -160,7 +160,7 @@ each, built in from the root of this repository:
 | Ed25519 signing key: signs every release | `release-ed25519.pub` | `K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc=` |
 | Ed25519 backup key: signs only when the signing key is lost or stolen | `release-ed25519-backup.pub` | `ewkcNYKazqLkemunSTVSHL5ESd857a2zEesBQeS+nRM=` |
 | ML-DSA-87 signing key: signs every release | `release-mldsa87.pub` | `m70D0e8fR/2N/cqMffOv+RSdjXxGHfbZjivWhiQd/wA=` |
-| ML-DSA-87 backup key: signs only when the signing key is lost or stolen | `release-mldsa87-backup.pub` | `BACKUP-KEY-NOT-IN-YET` |
+| ML-DSA-87 backup key: signs only when the signing key is lost or stolen | `release-mldsa87-backup.pub` | `PXdBzjZn5l7U/BEb8jM9Mk2o2AAkSKPC3eysvcLCtII=` |
 
 For each algorithm, the signing key and the backup key are equally good.
 [llm-memory-api](https://github.com/jeffdafoe/llm-memory-api) has the same four
