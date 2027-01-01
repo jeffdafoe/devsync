@@ -28,8 +28,8 @@ differences:
 
 ## Download
 
-Each release has a built `devsync.exe`, `checksums.txt` and
-`checksums.txt.sig`:
+Each release has a built `devsync.exe`, `checksums.txt` and two signatures of
+it, `checksums.txt.sig` and `checksums.txt.mldsa.sig`:
 https://github.com/jeffdafoe/devsync/releases/latest
 
 GitHub Actions builds a draft release for each change on `main` that alters
@@ -37,12 +37,14 @@ the exe. The maintainer signs it and publishes it (see
 [Releases](#releases)).
 
 To check that the maintainer signed the release, and that the exe is the
-signed one (OpenSSL 3 or later, with `release-ed25519.pub` from this repo, or
-`release-ed25519-backup.pub` if the release was signed with the backup key;
-see [Release keys](#release-keys)):
+signed one (OpenSSL 3.5 or later, with the `.pub` files from this repo, or the
+`-backup.pub` file if the release was signed with that backup key; see
+[Release keys](#release-keys)). Releases up to v1.0.18 have only the first
+signature:
 
 ```
 openssl pkeyutl -verify -pubin -inkey release-ed25519.pub -rawin -in checksums.txt -sigfile checksums.txt.sig
+openssl pkeyutl -verify -pubin -inkey release-mldsa87.pub -rawin -in checksums.txt -sigfile checksums.txt.mldsa.sig
 sha256sum -c checksums.txt
 ```
 
@@ -58,12 +60,13 @@ A release build checks GitHub for a newer release at start and once per day.
 When there is one, a banner shows **Update and restart**. Nothing installs
 without that click.
 
-- devsync checks `checksums.txt.sig`, an Ed25519 signature over the exact
-  bytes of `checksums.txt`, with the public keys built into the exe (see
+- devsync checks two signatures over the exact bytes of `checksums.txt`, with
+  the public keys built into the exe: `checksums.txt.sig` (Ed25519) and
+  `checksums.txt.mldsa.sig` (ML-DSA-87). It needs both (see
   [Release keys](#release-keys)). The first line of `checksums.txt` names the
   release (`# devsync release v1.2.3`), and devsync refuses a
   `checksums.txt` that names another one.
-- A release without `checksums.txt.sig` shows in the banner with the reason
+- A release without one of the signatures shows in the banner with the reason
   and no button. A signature or release name that does not check out stops
   the update after the click, with the reason, before the exe downloads.
 - devsync then downloads the new exe and compares its SHA-256 with
@@ -90,20 +93,21 @@ without that click.
    (`gh pr view <number> --json mergeCommit --jq .mergeCommit.oid`):
 
    ```
-   RELEASE_SIGNING_KEY=<private key file> scripts/sign-release.sh vX.Y.Z <commit SHA>
+   RELEASE_SIGNING_KEY=<Ed25519 key file> RELEASE_SIGNING_KEY_MLDSA=<ML-DSA-87 key file> \
+       scripts/sign-release.sh vX.Y.Z <commit SHA>
    ```
 
    The script runs in Git Bash or on Linux, with `gh`, `git`, Go and OpenSSL
-   3 or later. It finds the one draft for the tag and checks that
+   3.5 or later. It finds the one draft for the tag and checks that
    `checksums.txt` names the tag and lists the draft's exe. It checks that
    the tag points to the approved commit and that the commit is on `main`'s
-   first-parent history. The key must be one of the release keys built into
+   first-parent history. Each key must be one of the release keys built into
    that commit, and the latest published release must trust it too; the
-   script says which key it is and gives its fingerprint. It builds that
+   script says which keys they are and gives their fingerprints. It builds that
    commit itself and goes on only when
    the exe is byte for byte the release's exe. Then it signs `checksums.txt`
-   with the private key, verifies the signature with its public half,
-   uploads `checksums.txt.sig`, checks the draft and the tag again and
+   with both private keys, verifies each signature with its public half,
+   uploads the two signatures, checks the draft and the tag again and
    publishes the release as latest. A tag with a suffix (`v1.2.0-rc1`)
    becomes a pre-release. On any error before the publish it stops, and the
    release stays a draft.
@@ -145,22 +149,34 @@ instead of using **Update and restart** in an older version.
 
 ## Release keys
 
-The release builds of devsync trust two Ed25519 keys, built in from the root
-of this repository:
+Each release has two signatures, and devsync requires both: one by Ed25519 and
+one by [ML-DSA-87](https://csrc.nist.gov/pubs/fips/204/final), which is made to
+hold against quantum computers too. Somebody who breaks one of the two
+algorithms still cannot sign an update. The release builds trust two keys of
+each, built in from the root of this repository:
 
 | Key | File | Fingerprint |
 |---|---|---|
-| Signing key: signs every release | `release-ed25519.pub` | `K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc=` |
-| Backup key: signs only when the signing key is lost or stolen | `release-ed25519-backup.pub` | `ewkcNYKazqLkemunSTVSHL5ESd857a2zEesBQeS+nRM=` |
+| Ed25519 signing key: signs every release | `release-ed25519.pub` | `K3Q1/t0kGMcae7fDJEBNnjmaOVmqSilEiXLpb559dDc=` |
+| Ed25519 backup key: signs only when the signing key is lost or stolen | `release-ed25519-backup.pub` | `ewkcNYKazqLkemunSTVSHL5ESd857a2zEesBQeS+nRM=` |
+| ML-DSA-87 signing key: signs every release | `release-mldsa87.pub` | `m70D0e8fR/2N/cqMffOv+RSdjXxGHfbZjivWhiQd/wA=` |
+| ML-DSA-87 backup key: signs only when the signing key is lost or stolen | `release-mldsa87-backup.pub` | `BACKUP-KEY-NOT-IN-YET` |
 
-A release signed with either key is accepted.
-[llm-memory-api](https://github.com/jeffdafoe/llm-memory-api) has the same two
-keys. The maintainer keeps the private half of the backup key apart from the
-machine that holds the signing key. GitHub has neither.
+For each algorithm, the signing key and the backup key are equally good.
+[llm-memory-api](https://github.com/jeffdafoe/llm-memory-api) has the same four
+keys. The maintainer keeps the private halves of the backup keys apart from the
+machine that holds the signing keys. GitHub has none of them.
 
-The fingerprint is the raw public key in base64. To check a key file, open it:
-the line between BEGIN and END must be `MCowBQYDK2VwAyEA` followed by the
-fingerprint. The fingerprints are also at
+The fingerprint of an Ed25519 key is the raw public key in base64. To check a
+key file, open it: the line between BEGIN and END must be `MCowBQYDK2VwAyEA`
+followed by the fingerprint. An ML-DSA-87 key is too long for that, so its
+fingerprint is a SHA-256. This prints it (OpenSSL 3.5 or later):
+
+```
+openssl pkey -pubin -in release-mldsa87.pub -outform DER | openssl dgst -sha256 -binary | base64
+```
+
+The fingerprints are also at
 [llm-memory.net/release-keys](https://llm-memory.net/release-keys), outside
 GitHub.
 
@@ -177,8 +193,13 @@ Three facts decide the steps:
   [llm-memory-api](https://github.com/jeffdafoe/llm-memory-api) have the same
   keys. Make each change in both.
 
+The steps below are for one key, of either algorithm. Their file names are for
+Ed25519; for ML-DSA-87 read `release-mldsa87` in each. The other algorithm's
+key goes on signing as before. If one machine held both signing keys and was
+lost or broken into, do the steps for both keys in the same release.
+
 The updater and `sign-release.sh` trust every file with a name like
-`release-ed25519*.pub`. A key change touches the key file, the fingerprints in
+`release-ed25519*.pub` or `release-mldsa87*.pub`. A key change touches the key file, the fingerprints in
 this README, and the test (`update_test.go`). The tests fail until they all
 agree. The page at llm-memory.net changes only when that server is deployed.
 Take the fingerprint from the person who made the key, not from the file.
@@ -235,7 +256,9 @@ Take the fingerprint from the person who made the key, not from the file.
 **What this does not solve**
 
 - A stolen key is not revoked. Until an install has the release that drops the
-  key, it still accepts what the thief signs.
+  key, it still accepts that key's signature.
+- Versions from before the ML-DSA-87 signature (up to v1.0.18) check only the
+  Ed25519 one. Each release keeps it, so they can still update.
 - Versions from before the backup key was added trust only the signing key
   `K3Q1…`. If that key is lost, they need an install by hand. If it is stolen,
   they accept what the thief signs until someone installs a newer version by
@@ -373,8 +396,8 @@ These checks watch the code and its dependencies:
   attestation (see [Download](#download)).
 - **Release signature:** the maintainer builds each release again, checks
   that the exe is the same, and signs its `checksums.txt` with an Ed25519 key
-  that GitHub never has (see [Releases](#releases)).
-- **Self-update:** devsync installs a release only when `checksums.txt.sig`
-  verifies with a release key built into the exe, `checksums.txt` names
+  and an ML-DSA-87 key that GitHub never has (see [Releases](#releases)).
+- **Self-update:** devsync installs a release only when both signatures of
+  `checksums.txt` verify with release keys built into the exe, `checksums.txt` names
   that release, and the downloaded exe matches `checksums.txt`. It replaces
   nothing otherwise (see [Updates](#updates)).

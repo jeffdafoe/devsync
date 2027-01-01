@@ -8,7 +8,7 @@
 # The page, the code (not the tests), the release public keys (update.go
 # embeds them) and the icon resource. go.mod is not here: only a part of it
 # reaches the exe, see go_mod_build_view.
-EXE_PATHSPEC=('*.go' ':(exclude)*_test.go' ui.html 'release-ed25519*.pub' rsrc_windows_amd64.syso)
+EXE_PATHSPEC=('*.go' ':(exclude)*_test.go' ui.html 'release-ed25519*.pub' 'release-mldsa87*.pub' rsrc_windows_amd64.syso)
 
 # Direct requirements of a go.mod (read from stdin) as "path version" lines.
 direct_requires() {

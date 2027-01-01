@@ -1,3 +1,6 @@
 # go:embed copies these files into the exe byte for byte, and a test compares
 # them byte for byte, so a Windows checkout must not turn them into CRLF.
 release-ed25519*.pub text eol=lf
+release-mldsa87*.pub text eol=lf
+testdata/openssl-checksums.txt text eol=lf
+testdata/*.sig binary
