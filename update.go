@@ -53,7 +53,7 @@ const (
 	updateSignatureAsset = "checksums.txt.sig"
 
 	// updateMLDSASignatureAsset is the second signature over the same bytes,
-	// by ML-DSA-87, which a quantum computer cannot forge either: 4627 raw
+	// by ML-DSA-87, designed to resist quantum attacks too: 4627 raw
 	// bytes, with an empty context string, as OpenSSL makes it. Both are
 	// required, so breaking one of the two algorithms is not enough. Versions
 	// from before it read only updateSignatureAsset, so each release keeps

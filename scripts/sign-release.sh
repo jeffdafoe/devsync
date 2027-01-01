@@ -94,9 +94,8 @@ for tool in gh git go openssl sha256sum cmp; do
     command -v "$tool" > /dev/null || die "$tool is not on PATH"
 done
 
-# The list is read whole: a grep that exits early could make openssl fail on a
-# closed pipe.
-grep 'ML-DSA-87' <<< "$(openssl list -signature-algorithms 2> /dev/null)" > /dev/null ||
+algorithms="$(openssl list -signature-algorithms)" || die "openssl cannot list its signature algorithms"
+grep 'ML-DSA-87' <<< "$algorithms" > /dev/null ||
     die "this openssl has no ML-DSA-87; it needs OpenSSL 3.5 or later ($(openssl version))"
 
 WORK="$(mktemp -d)"

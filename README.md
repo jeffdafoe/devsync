@@ -43,8 +43,8 @@ signed one (OpenSSL 3.5 or later, with the `.pub` files from this repo, or the
 signature:
 
 ```
-openssl pkeyutl -verify -pubin -inkey release-ed25519.pub -rawin -in checksums.txt -sigfile checksums.txt.sig
-openssl pkeyutl -verify -pubin -inkey release-mldsa87.pub -rawin -in checksums.txt -sigfile checksums.txt.mldsa.sig
+openssl pkeyutl -verify -pubin -inkey release-ed25519.pub -rawin -in checksums.txt -sigfile checksums.txt.sig &&
+openssl pkeyutl -verify -pubin -inkey release-mldsa87.pub -rawin -in checksums.txt -sigfile checksums.txt.mldsa.sig &&
 sha256sum -c checksums.txt
 ```
 
@@ -150,8 +150,8 @@ instead of using **Update and restart** in an older version.
 ## Release keys
 
 Each release has two signatures, and devsync requires both: one by Ed25519 and
-one by [ML-DSA-87](https://csrc.nist.gov/pubs/fips/204/final), which is made to
-hold against quantum computers too. Somebody who breaks one of the two
+one by [ML-DSA-87](https://csrc.nist.gov/pubs/fips/204/final), which is
+designed to resist quantum attacks too. Somebody who breaks one of the two
 algorithms still cannot sign an update. The release builds trust two keys of
 each, built in from the root of this repository:
 
